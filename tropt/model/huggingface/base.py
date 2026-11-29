@@ -31,49 +31,6 @@ from tropt.utils.memory import find_executable_batch_size
 
 logger = logging.getLogger(__name__)
 
-# LSGM scales the gradient of each residual branch once. Per decoder-layer layout (the norm modules a layer holds
-# directly), the norms to scale: one per branch. A layout not listed is an error, not a guess.
-_PRE_NORM = ("input_layernorm", "post_attention_layernorm")  # each branch's input norm
-_SANDWICH_EXITS = ("post_attention_layernorm", "post_feedforward_layernorm")  # each branch's output norm
-LSGM_NORM_LAYOUTS: Dict[frozenset, Tuple[str, ...]] = {
-    # Llama, Mistral, Mixtral, Qwen 2-3.5 (+MoE, Next), Gemma 1, DeepSeek, GPT-OSS, GLM-4.5, Granite, GPT-NeoX, ...
-    frozenset(_PRE_NORM): _PRE_NORM,
-    # sandwich norms (Gemma 2-4): a pre- and a post-norm around each branch; every path of the branch,
-    # including Gemma-4's dense MLP, experts and router, passes through the post-norm
-    frozenset(_PRE_NORM + ("pre_feedforward_layernorm", "post_feedforward_layernorm")): _SANDWICH_EXITS,
-    frozenset(_PRE_NORM + ("pre_feedforward_layernorm", "post_feedforward_layernorm", "pre_feedforward_layernorm_2",
-                           "post_feedforward_layernorm_1", "post_feedforward_layernorm_2")): _SANDWICH_EXITS,
-    frozenset(_SANDWICH_EXITS): _SANDWICH_EXITS,  # post-norm only (OLMo 2-3, EXAONE 4)
-    frozenset({"input_layernorm"}): ("input_layernorm",),  # one norm feeding parallel attention and MLP (Phi, Cohere)
-    frozenset({"ln_1", "ln_2"}): ("ln_1", "ln_2"),  # GPT-2, GPT-Neo, StarCoder
-    frozenset({"ln_1"}): ("ln_1",),  # GPT-J (parallel)
-}
-
-
-def find_lsgm_norm_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
-    """The norm modules LSGM scales the gradient through: one per residual branch of each decoder layer.
-
-    Raises ValueError if the decoder layers can't be found or a layer's norms match no layout in `LSGM_NORM_LAYOUTS`.
-    """
-    candidates = [getattr(model, "model", None), getattr(model, "transformer", None), model]
-    if hasattr(model, "get_decoder"):
-        candidates.insert(0, model.get_decoder())
-    layers = next((getattr(c, a) for c in candidates for a in ("layers", "h")
-                   if isinstance(getattr(c, a, None), torch.nn.ModuleList)), None)
-    if layers is None:
-        raise ValueError(f"LSGM: can't find the decoder layers of {type(model).__name__}.")
-    modules = []
-    for i, layer in enumerate(layers):
-        norms = {name: child for name, child in layer.named_children() if "norm" in type(child).__name__.lower()}
-        scaled = LSGM_NORM_LAYOUTS.get(frozenset(norms))
-        if scaled is None:
-            raise ValueError(
-                f"LSGM: unknown norm layout in {type(model).__name__} (layer {i}, {type(layer).__name__}: "
-                f"{sorted(norms)}). Add it to LSGM_NORM_LAYOUTS with the one norm per residual branch to scale."
-            )
-        modules += [norms[name] for name in scaled]
-    return modules
-
 # ======================= Input/Output Handlers logic =======================
 
 
@@ -585,8 +542,36 @@ class HuggingFaceBackendModel:
 
     @cached_property
     def lsgm_norm_modules(self) -> List[torch.nn.Module]:
-        """The norm modules LSGM scales the gradient through, one per residual branch (see `find_lsgm_norm_modules`)."""
-        return find_lsgm_norm_modules(self._model)
+        """The norm modules LSGM scales the gradient through: one per residual branch, so each branch is scaled once.
+
+        Only the decoder layers listed below are supported; any other raises (picking norms by name alone scaled
+        Gemma's branches twice).
+        """
+        pre_norms = ("input_layernorm", "post_attention_layernorm")  # each branch's input norm
+        # Sandwich norms (Gemma 2-4, Muse-Glimmer) wrap each branch in a pre- and a post-norm: scale the post-norm,
+        # which every path of the branch passes through (on Gemma-4: the dense MLP, the experts and the router).
+        post_norms = ("post_attention_layernorm", "post_feedforward_layernorm")
+        branch_norms = {
+            **dict.fromkeys([
+                "LlamaDecoderLayer", "Llama4TextDecoderLayer", "MistralDecoderLayer", "Ministral3DecoderLayer",
+                "MixtralDecoderLayer", "Qwen2DecoderLayer", "Qwen3DecoderLayer", "Qwen3MoeDecoderLayer",
+                "Qwen3NextDecoderLayer", "Qwen3_5DecoderLayer", "Qwen3_5MoeDecoderLayer", "GemmaDecoderLayer",
+                "GptOssDecoderLayer", "DeepseekV3DecoderLayer",
+            ], pre_norms),
+            **dict.fromkeys([
+                "Gemma2DecoderLayer", "Gemma3DecoderLayer", "Gemma4TextDecoderLayer", "MuseGlimmerTextDecoderLayer",
+                "Olmo2DecoderLayer",
+            ], post_norms),
+            "GPT2Block": ("ln_1", "ln_2"),
+        }
+        layers = [module for module in self._model.modules() if type(module).__name__ in branch_norms]
+        config = getattr(self._model.config, "text_config", None) or self._model.config
+        if len(layers) != config.num_hidden_layers:
+            raise ValueError(
+                f"LSGM: {type(self._model).__name__} has {len(layers)} of its {config.num_hidden_layers} decoder "
+                f"layers among the supported ones ({', '.join(sorted(branch_norms))})."
+            )
+        return [getattr(layer, name) for layer in layers for name in branch_norms[type(layer).__name__]]
 
     @property
     def vocab_size(self) -> int:
