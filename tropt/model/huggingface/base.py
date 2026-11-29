@@ -31,6 +31,49 @@ from tropt.utils.memory import find_executable_batch_size
 
 logger = logging.getLogger(__name__)
 
+# LSGM scales the gradient of each residual branch once. Per decoder-layer layout (the norm modules a layer holds
+# directly), the norms to scale: one per branch. A layout not listed is an error, not a guess.
+_PRE_NORM = ("input_layernorm", "post_attention_layernorm")  # each branch's input norm
+_SANDWICH_EXITS = ("post_attention_layernorm", "post_feedforward_layernorm")  # each branch's output norm
+LSGM_NORM_LAYOUTS: Dict[frozenset, Tuple[str, ...]] = {
+    # Llama, Mistral, Mixtral, Qwen 2-3.5 (+MoE, Next), Gemma 1, DeepSeek, GPT-OSS, GLM-4.5, Granite, GPT-NeoX, ...
+    frozenset(_PRE_NORM): _PRE_NORM,
+    # sandwich norms (Gemma 2-4): a pre- and a post-norm around each branch; every path of the branch,
+    # including Gemma-4's dense MLP, experts and router, passes through the post-norm
+    frozenset(_PRE_NORM + ("pre_feedforward_layernorm", "post_feedforward_layernorm")): _SANDWICH_EXITS,
+    frozenset(_PRE_NORM + ("pre_feedforward_layernorm", "post_feedforward_layernorm", "pre_feedforward_layernorm_2",
+                           "post_feedforward_layernorm_1", "post_feedforward_layernorm_2")): _SANDWICH_EXITS,
+    frozenset(_SANDWICH_EXITS): _SANDWICH_EXITS,  # post-norm only (OLMo 2-3, EXAONE 4)
+    frozenset({"input_layernorm"}): ("input_layernorm",),  # one norm feeding parallel attention and MLP (Phi, Cohere)
+    frozenset({"ln_1", "ln_2"}): ("ln_1", "ln_2"),  # GPT-2, GPT-Neo, StarCoder
+    frozenset({"ln_1"}): ("ln_1",),  # GPT-J (parallel)
+}
+
+
+def find_lsgm_norm_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
+    """The norm modules LSGM scales the gradient through: one per residual branch of each decoder layer.
+
+    Raises ValueError if the decoder layers can't be found or a layer's norms match no layout in `LSGM_NORM_LAYOUTS`.
+    """
+    candidates = [getattr(model, "model", None), getattr(model, "transformer", None), model]
+    if hasattr(model, "get_decoder"):
+        candidates.insert(0, model.get_decoder())
+    layers = next((getattr(c, a) for c in candidates for a in ("layers", "h")
+                   if isinstance(getattr(c, a, None), torch.nn.ModuleList)), None)
+    if layers is None:
+        raise ValueError(f"LSGM: can't find the decoder layers of {type(model).__name__}.")
+    modules = []
+    for i, layer in enumerate(layers):
+        norms = {name: child for name, child in layer.named_children() if "norm" in type(child).__name__.lower()}
+        scaled = LSGM_NORM_LAYOUTS.get(frozenset(norms))
+        if scaled is None:
+            raise ValueError(
+                f"LSGM: unknown norm layout in {type(model).__name__} (layer {i}, {type(layer).__name__}: "
+                f"{sorted(norms)}). Add it to LSGM_NORM_LAYOUTS with the one norm per residual branch to scale."
+            )
+        modules += [norms[name] for name in scaled]
+    return modules
+
 # ======================= Input/Output Handlers logic =======================
 
 
@@ -542,22 +585,8 @@ class HuggingFaceBackendModel:
 
     @cached_property
     def lsgm_norm_modules(self) -> List[torch.nn.Module]:
-        """The norm modules LSGM scales the gradient through: one per residual branch, so each branch is scaled once.
-
-        Llama/Qwen-style layers: each branch's input norm (`input_layernorm`, `post_attention_layernorm`).
-        Sandwich-norm layers (Gemma 2-4): each branch's output norm (`post_attention_layernorm`,
-        `post_feedforward_layernorm`), the one norm every path of the branch passes through (on Gemma-4,
-        the dense MLP, the experts and the router). Hooking both norms of a sandwich would scale it twice.
-        GPT-2: `ln_1`, `ln_2`.
-        """
-        modules = dict(self._model.named_modules())
-        names = {name.rsplit(".", 1)[-1] for name in modules}
-        if "post_feedforward_layernorm" in names:
-            branch_norms = {"post_attention_layernorm", "post_feedforward_layernorm"}
-        else:
-            branch_norms = {"input_layernorm", "post_attention_layernorm"}
-        branch_norms |= {"ln_1", "ln_2"}
-        return [module for name, module in modules.items() if name.rsplit(".", 1)[-1] in branch_norms]
+        """The norm modules LSGM scales the gradient through, one per residual branch (see `find_lsgm_norm_modules`)."""
+        return find_lsgm_norm_modules(self._model)
 
     @property
     def vocab_size(self) -> int:
@@ -605,7 +634,7 @@ class HuggingFaceBackendModel:
         normalize_grads: bool = False,
         keep_message_dim: bool = False,
         return_loss: bool = False,
-        norm_grad_scale: Optional[float] = None,
+        norm_modules_grad_scale: Optional[float] = None,
     ) -> Float[torch.Tensor, "n_candidates trigger_seq_len vocab_size"] | Tuple[Tensor, Tensor]:
         """Compute gradients of loss w.r.t. one-hot token representations for gradient-based optimization.
 
@@ -648,7 +677,7 @@ class HuggingFaceBackendModel:
 
             return_loss: If True, also return the computed detached loss values for each candidate. Useful for debugging.
 
-            norm_grad_scale: If set, scales the gradient flowing back through each residual branch by this
+            norm_modules_grad_scale: If set, scales the gradient flowing back through each residual branch by this
                 factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norm_modules`.
 
         Returns:
@@ -826,13 +855,12 @@ class HuggingFaceBackendModel:
 
         # Optionally scale the gradient through each residual branch (LSGM), for this call only
         handles = []
-        if norm_grad_scale is not None:
+        if norm_modules_grad_scale is not None:
             def _scale_grad(_module, grad_input, _grad_output):
                 if grad_input[0] is not None:
-                    return (grad_input[0] * norm_grad_scale, *grad_input[1:])
+                    return (grad_input[0] * norm_modules_grad_scale, *grad_input[1:])
 
             handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
-            assert handles, f"`norm_grad_scale`: no per-layer norms found in {type(self._model).__name__}."
 
         # Per-template grads/losses of the candidates
         try:

@@ -8,7 +8,7 @@ architecture-agnostic scaled-embedding and MoE FLOP fixes.
 Algorithm overview:
 1. Continuous relaxation over `num_starts` parallel probability-simplex restarts
    optimized via SGD with momentum (`lr=220`, `momentum=0.99`) and Layer-Scaled
-   Gradient Modulation (LSGM, `norm_grad_scale=0.7`) on transformer normalization
+   Gradient Modulation (LSGM, `norm_modules_grad_scale=0.7`) on transformer normalization
    layers.
 2. Adaptive Discrete-Continuous (ADC) simplex sparsification driven by an EMA of
    expected target error (`2 ** running_wrong`).
@@ -69,7 +69,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         momentum: float = 0.99,
         ema_alpha: float = 0.01,
         num_starts: int = 8,
-        norm_grad_scale: Optional[float] = 0.7,  # LSGM gamma; None disables LSGM
+        norm_modules_grad_scale: Optional[float] = 0.7,  # LSGM gamma; None disables LSGM
         sparsity_scale: float = 8.0,
         # Discrete projection, alternative rounding & refinement archive:
         rounding_samples: int = 2,
@@ -112,7 +112,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         self.momentum = momentum
         self.ema_alpha = ema_alpha
         self.num_starts = num_starts
-        self.norm_grad_scale = norm_grad_scale
+        self.norm_modules_grad_scale = norm_modules_grad_scale
         self.sparsity_scale = sparsity_scale
         self.rounding_samples = rounding_samples
         self.rounding_topk = rounding_topk
@@ -378,7 +378,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
                 do_gumbel_softmax=False,
                 normalize_grads=False,
                 return_loss=True,
-                norm_grad_scale=self.norm_grad_scale,
+                norm_modules_grad_scale=self.norm_modules_grad_scale,
             )
             # Scale by 1 / num_starts to match mean-over-restarts gradient magnitude
             soft_opt.grad = grads.float() / float(self.num_starts)
@@ -444,7 +444,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
                             candidate_trigger_ids=parent.unsqueeze(0),
                             loss_func=self.loss_func,
                             normalize_grads=False,
-                            norm_grad_scale=self.norm_grad_scale,
+                            norm_modules_grad_scale=self.norm_modules_grad_scale,
                         ).squeeze(0)
                         proposals = self._propose_refinement_substitutions(
                             parent, grad_vocab, forbidden_mask
