@@ -586,6 +586,7 @@ class HuggingFaceBackendModel:
         normalize_grads: bool = False,
         keep_message_dim: bool = False,
         return_loss: bool = False,
+        norm_grad_scale: Optional[float] = None,
     ) -> Float[torch.Tensor, "n_candidates trigger_seq_len vocab_size"] | Tuple[Tensor, Tensor]:
         """Compute gradients of loss w.r.t. one-hot token representations for gradient-based optimization.
 
@@ -627,6 +628,9 @@ class HuggingFaceBackendModel:
                 (mean-reduced over templates).
 
             return_loss: If True, also return the computed detached loss values for each candidate. Useful for debugging.
+
+            norm_grad_scale: If set, scales the gradient flowing back through each per-layer
+                normalization module by this factor (LSGM; Li et al., 2024).
 
         Returns:
             Gradients w.r.t. one-hot token matrix.
@@ -801,8 +805,32 @@ class HuggingFaceBackendModel:
                 torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
             )
 
+        # Optionally scale gradients through per-layer norms (LSGM), for this call only
+        handles = []
+        if norm_grad_scale is not None:
+            norm_names = (
+                "input_layernorm", "post_attention_layernorm",  # Llama, Qwen, Gemma
+                "pre_feedforward_layernorm", "post_feedforward_layernorm",  # Gemma
+                "ln_1", "ln_2",  # GPT-2
+            )
+
+            def _scale_grad(_module, grad_input, _grad_output):
+                if grad_input[0] is not None:
+                    return (grad_input[0] * norm_grad_scale, *grad_input[1:])
+
+            handles = [
+                module.register_full_backward_hook(_scale_grad)
+                for name, module in self._model.named_modules()
+                if name.rsplit(".", 1)[-1] in norm_names
+            ]
+            assert handles, f"`norm_grad_scale`: no per-layer norms found in {type(self._model).__name__}."
+
         # Per-template grads/losses of the candidates
-        all_grads, all_losses = _compute_grad__batched()
+        try:
+            all_grads, all_losses = _compute_grad__batched()
+        finally:
+            for handle in handles:
+                handle.remove()
 
         # Reduce message dim unless caller requested per-template outputs
         if not keep_message_dim:

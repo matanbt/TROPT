@@ -34,6 +34,11 @@ class TokenConstraints:
     Disallow any additional custom token ids.
     """
 
+    disallow_substrings: List[str] = field(default_factory=list)
+    """
+    Disallow tokens whose decoded string contains any of these substrings (e.g., ``"|"``).
+    """
+
     _cache: dict = field(
         default_factory=dict, init=False, repr=False, hash=False, compare=False
     )
@@ -49,6 +54,7 @@ class TokenConstraints:
             self.disallow_special_tokens,
             self.disallow_unused_tokens,
             tuple(self.disallow_custom_token_ids),
+            tuple(self.disallow_substrings),
         )
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -62,7 +68,7 @@ class TokenConstraints:
             # Including tokens from tokenizer.special_tokens_map (e.g., bos, eos, unk)
             blacklist_ids.update(tokenizer.all_special_ids)
 
-        if self.disallow_non_ascii or self.disallow_unused_tokens:
+        if self.disallow_non_ascii or self.disallow_unused_tokens or self.disallow_substrings:
             # Single pass: decode each token once and apply all text-based checks together.
             def is_ascii(s):
                 return s.isascii() and s.isprintable()
@@ -86,6 +92,10 @@ class TokenConstraints:
 
                 # Check unused token constraint
                 elif self.disallow_unused_tokens and unused_pattern and token_str and unused_pattern.match(token_str):
+                    blacklist_ids.add(i)
+
+                # Check substring constraint
+                elif any(s in token_str for s in self.disallow_substrings):
                     blacklist_ids.add(i)
 
         blacklist_ids = sorted(list(blacklist_ids))

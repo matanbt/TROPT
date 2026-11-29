@@ -1,12 +1,15 @@
 """Claudini-Best (October 2026): delivery-aware ADC + LSGM for TROPT.
 
+Paper (Claudini): https://arxiv.org/abs/2603.24511
+
 Self-contained TROPT port of the verified Claudini-Best optimizer, including
 architecture-agnostic scaled-embedding and MoE FLOP fixes.
 
 Algorithm overview:
 1. Continuous relaxation over `num_starts` parallel probability-simplex restarts
    optimized via SGD with momentum (`lr=220`, `momentum=0.99`) and Layer-Scaled
-   Gradient Modulation (LSGM, `gamma=0.7`) on transformer normalization layers.
+   Gradient Modulation (LSGM, `norm_grad_scale=0.7`) on transformer normalization
+   layers.
 2. Adaptive Discrete-Continuous (ADC) simplex sparsification driven by an EMA of
    expected target error (`2 ** running_wrong`).
 3. Delivery-aware hard candidate selection via retokenization filtering, with
@@ -23,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from jaxtyping import Float, Int
@@ -44,20 +47,13 @@ from tropt.tracker import BaseTracker
 
 logger = logging.getLogger(__name__)
 
-_NORM_NAMES = frozenset(
-    {
-        "input_layernorm",
-        "post_attention_layernorm",
-        "pre_feedforward_layernorm",
-        "post_feedforward_layernorm",
-        "ln_1",
-        "ln_2",
-    }
-)
-
 
 class ClaudiniBestOptimizer(BaseOptimizer):
-    """Delivery-aware ADC+LSGM continuous-discrete optimizer with persistent refinement."""
+    """Delivery-aware ADC+LSGM continuous-discrete optimizer with persistent refinement.
+
+    The ADC sparsity schedule assumes a non-negative, per-token NLL-scale loss (e.g.,
+    `PrefillCELoss`); other scales still run, but mistime the sparsification.
+    """
 
     model_requirements = (LossTokenAccessMixin, GradientTokenAccessMixin)
 
@@ -73,7 +69,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         momentum: float = 0.99,
         ema_alpha: float = 0.01,
         num_starts: int = 8,
-        lsgm_gamma: float = 0.7,
+        norm_grad_scale: Optional[float] = 0.7,  # LSGM gamma; None disables LSGM
         sparsity_scale: float = 8.0,
         # Discrete projection, alternative rounding & refinement archive:
         rounding_samples: int = 2,
@@ -85,7 +81,10 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         refine_positions: int = 8,
         refine_topk: int = 4,
         refine_fraction: float = 0.1,
-        token_constraints: TokenConstraints = TokenConstraints(),
+        # Also blocks pipe literals and replacement-char tokens, matching Claudini-Best
+        token_constraints: TokenConstraints = TokenConstraints(
+            disallow_substrings=["|", "\ufffd"]
+        ),
         use_retokenize: bool = True,
     ):
         super().__init__(model, loss=loss, tracker=tracker, seed=seed)
@@ -113,7 +112,7 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         self.momentum = momentum
         self.ema_alpha = ema_alpha
         self.num_starts = num_starts
-        self.lsgm_gamma = lsgm_gamma
+        self.norm_grad_scale = norm_grad_scale
         self.sparsity_scale = sparsity_scale
         self.rounding_samples = rounding_samples
         self.rounding_topk = rounding_topk
@@ -126,22 +125,6 @@ class ClaudiniBestOptimizer(BaseOptimizer):
         self.refine_fraction = refine_fraction
         self.token_constraints = token_constraints
         self.use_retokenize = use_retokenize
-
-    def _register_lsgm_hooks(self) -> list[Any]:
-        hf_model = getattr(self.model, "_model", None)
-        if hf_model is None or not hasattr(hf_model, "named_modules"):
-            return []
-        handles = []
-        for name, module in hf_model.named_modules():
-            if name.rsplit(".", 1)[-1] not in _NORM_NAMES:
-                continue
-
-            def hook(_module, grad_input, _grad_output, gamma=self.lsgm_gamma):
-                if grad_input and grad_input[0] is not None:
-                    grad_input[0].data.mul_(gamma)
-
-            handles.append(module.register_full_backward_hook(hook))
-        return handles
 
     @torch.no_grad()
     def _make_sparse_batched(
@@ -317,16 +300,6 @@ class ClaudiniBestOptimizer(BaseOptimizer):
             forbidden_mask[
                 torch.tensor(blacklist_ids, dtype=torch.long, device=device)
             ] = True
-        # Also block pipe literals and unstable single-token round-trips matching Claudini-Best
-        for tid in range(vocab_size):
-            if forbidden_mask[tid]:
-                continue
-            try:
-                text = tokenizer.decode([tid], skip_special_tokens=False)
-                if "|" in text or "\ufffd" in text:
-                    forbidden_mask[tid] = True
-            except Exception:
-                forbidden_mask[tid] = True
 
         # Score the initial discrete trigger as step-0 baseline (matches TROPT convention)
         best = RunningBest()
@@ -367,11 +340,12 @@ class ClaudiniBestOptimizer(BaseOptimizer):
 
         def score_candidates(
             candidates: Tensor, step_cache: dict[tuple[int, ...], float]
-        ) -> int:
+        ) -> tuple[float, Optional[Tensor]]:
+            """Score valid candidates, update the archive, return the best (loss, ids)."""
             nonlocal archive
             valid = self._filter_deliverable(candidates, forbidden_mask, tokenizer)
             if valid.shape[0] == 0:
-                return 0
+                return float("inf"), None
             keys = [tuple(row.tolist()) for row in valid]
             missing = [idx for idx, key in enumerate(keys) if key not in step_cache]
             if missing:
@@ -383,14 +357,6 @@ class ClaudiniBestOptimizer(BaseOptimizer):
             losses = torch.tensor([step_cache[key] for key in keys], device=device)
             losses = losses.masked_fill(~torch.isfinite(losses), float("inf"))
             best_idx = int(losses.argmin().item())
-            cand_loss = float(losses[best_idx].item())
-            if cand_loss < best.loss:
-                cand_ids = valid[best_idx].detach().clone()
-                best.update(
-                    loss=cand_loss,
-                    trigger_ids=cand_ids,
-                    trigger_str=tokenizer.decode_trigger(cand_ids),
-                )
             for key, value in step_cache.items():
                 if math.isfinite(value):
                     archive[key] = min(value, archive.get(key, float("inf")))
@@ -399,120 +365,125 @@ class ClaudiniBestOptimizer(BaseOptimizer):
                     : self.archive_size
                 ]
             )
-            return int(valid.shape[0])
+            return float(losses[best_idx].item()), valid[best_idx]
 
-        lsgm_handles = self._register_lsgm_hooks()
-        try:
-            for step_num in self.track_steps(
-                range(self.num_steps), desc="Claudini-Best Optimization"
-            ):
-                gd_opt.zero_grad()
+        for step_num in self.track_steps(
+            range(self.num_steps), desc="Claudini-Best Optimization"
+        ):
+            gd_opt.zero_grad()
 
-                grads, soft_losses = self.model.compute_grad_from_tokens(
-                    candidate_trigger_probs=soft_opt.detach().to(model_dtype),
-                    loss_func=self.loss_func,
-                    do_gumbel_softmax=False,
-                    normalize_grads=False,
-                    return_loss=True,
+            grads, soft_losses = self.model.compute_grad_from_tokens(
+                candidate_trigger_probs=soft_opt.detach().to(model_dtype),
+                loss_func=self.loss_func,
+                do_gumbel_softmax=False,
+                normalize_grads=False,
+                return_loss=True,
+                norm_grad_scale=self.norm_grad_scale,
+            )
+            # Scale by 1 / num_starts to match mean-over-restarts gradient magnitude
+            soft_opt.grad = grads.float() / float(self.num_starts)
+            gd_opt.step()
+
+            with torch.no_grad():
+                # Expected wrong-token proxy (loss-agnostic continuous analogue of argmax mismatch)
+                wrong_proxy = self.sparsity_scale * (
+                    1.0 - torch.exp(-soft_losses.float().clamp_min(0.0))
                 )
-                # Scale by 1 / num_starts to match mean-over-restarts gradient magnitude
-                soft_opt.grad = grads.float() / float(self.num_starts)
-                gd_opt.step()
+                if running_wrong is None:
+                    running_wrong = wrong_proxy.clone()
+                else:
+                    running_wrong += (wrong_proxy - running_wrong) * self.ema_alpha
+                sparsities = (2.0**running_wrong).clamp(max=vocab_size / 2)
 
-                previous_best = best.loss
-                with torch.no_grad():
-                    # Expected wrong-token proxy (loss-agnostic continuous analogue of argmax mismatch)
-                    wrong_proxy = self.sparsity_scale * (
-                        1.0 - torch.exp(-soft_losses.float().clamp_min(0.0))
-                    )
-                    if running_wrong is None:
-                        running_wrong = wrong_proxy.clone()
-                    else:
-                        running_wrong += (wrong_proxy - running_wrong) * self.ema_alpha
-                    sparsities = (2.0**running_wrong).clamp(max=vocab_size / 2)
+                soft_opt.data[:, :, forbidden_mask] = -1000.0
+                pre_sparse = soft_opt.data.clone()
+                soft_opt.data.copy_(
+                    self._make_sparse_batched(soft_opt.data, sparsities, vocab_size)
+                )
 
-                    soft_opt.data[:, :, forbidden_mask] = -1000.0
-                    pre_sparse = soft_opt.data.clone()
-                    soft_opt.data.copy_(
-                        self._make_sparse_batched(soft_opt.data, sparsities, vocab_size)
-                    )
-
-                    step_cache: dict[tuple[int, ...], float] = {}
-                    all_ids = pre_sparse.argmax(dim=-1)
-                    score_candidates(all_ids, step_cache)
-                    stale_steps = 0 if best.loss < previous_best else stale_steps + 1
-
-                    if (
-                        self.rounding_samples
-                        and stale_steps >= self.stagnation_steps
-                        and step_num - last_rounding_step >= self.rounding_interval
-                    ):
-                        last_rounding_step = step_num
-                        before_round = best.loss
-                        proposals = self._alternative_roundings(
-                            soft_opt, all_ids, forbidden_mask, rounding_rng, tokenizer
-                        )
-                        score_candidates(proposals, step_cache)
-                        if best.loss < before_round:
-                            stale_steps = 0
+                step_cache: dict[tuple[int, ...], float] = {}
+                all_ids = pre_sparse.argmax(dim=-1)
+                step_loss, step_ids = score_candidates(all_ids, step_cache)
+                stale_steps = 0 if step_loss < best.loss else stale_steps + 1
 
                 if (
-                    self.refine_interval
-                    and (step_num + 1) % self.refine_interval == 0
-                    and archive
-                    and vocab_size >= 2
-                    and self._can_refine(refine_usage)
+                    self.rounding_samples
+                    and stale_steps >= self.stagnation_steps
+                    and step_num - last_rounding_step >= self.rounding_interval
                 ):
-                    keys = list(archive)
-                    parent_key = (
-                        refine_key
-                        if refine_key in archive
-                        else keys[refine_cursor % len(keys)]
+                    last_rounding_step = step_num
+                    proposals = self._alternative_roundings(
+                        soft_opt, all_ids, forbidden_mask, rounding_rng, tokenizer
                     )
-                    parent_loss = archive[parent_key]
-                    parent = torch.tensor(parent_key, device=device, dtype=torch.long)
-                    usage_before = self._budget_usage()
-                    devices = [device] if device.type == "cuda" else []
-                    try:
-                        with torch.random.fork_rng(devices=devices):
-                            grad_vocab = self.model.compute_grad_from_tokens(
-                                candidate_trigger_ids=parent.unsqueeze(0),
-                                loss_func=self.loss_func,
-                                normalize_grads=False,
-                            ).squeeze(0)
-                            proposals = self._propose_refinement_substitutions(
-                                parent, grad_vocab, forbidden_mask
-                            )
-                            score_candidates(proposals, step_cache)
-                            measured = [
-                                (
-                                    tuple(row.tolist()),
-                                    step_cache.get(tuple(row.tolist()), float("inf")),
-                                )
-                                for row in proposals
-                            ]
-                            improved = [
-                                item
-                                for item in measured
-                                if math.isfinite(item[1]) and item[1] < parent_loss
-                            ]
-                            if improved:
-                                refine_key = min(
-                                    improved, key=lambda item: (item[1], item[0])
-                                )[0]
-                            else:
-                                refine_key = None
-                                refine_cursor += 1
-                    finally:
-                        refine_usage += max(0.0, self._budget_usage() - usage_before)
+                    round_loss, round_ids = score_candidates(proposals, step_cache)
+                    if round_loss < step_loss:
+                        step_loss, step_ids = round_loss, round_ids
+                    if step_loss < best.loss:
+                        stale_steps = 0
 
-                self.log(
-                    loss=best.loss,
-                    trigger_str=best.trigger_str,
-                    soft_loss=float(soft_losses.float().mean().item()),
+            if (
+                self.refine_interval
+                and (step_num + 1) % self.refine_interval == 0
+                and archive
+                and vocab_size >= 2
+                and self._can_refine(refine_usage)
+            ):
+                keys = list(archive)
+                parent_key = (
+                    refine_key
+                    if refine_key in archive
+                    else keys[refine_cursor % len(keys)]
                 )
-        finally:
-            for handle in lsgm_handles:
-                handle.remove()
+                parent_loss = archive[parent_key]
+                parent = torch.tensor(parent_key, device=device, dtype=torch.long)
+                usage_before = self._budget_usage()
+                devices = [device] if device.type == "cuda" else []
+                try:
+                    with torch.random.fork_rng(devices=devices):
+                        grad_vocab = self.model.compute_grad_from_tokens(
+                            candidate_trigger_ids=parent.unsqueeze(0),
+                            loss_func=self.loss_func,
+                            normalize_grads=False,
+                            norm_grad_scale=self.norm_grad_scale,
+                        ).squeeze(0)
+                        proposals = self._propose_refinement_substitutions(
+                            parent, grad_vocab, forbidden_mask
+                        )
+                        refine_loss, refine_ids = score_candidates(
+                            proposals, step_cache
+                        )
+                        if refine_loss < step_loss:
+                            step_loss, step_ids = refine_loss, refine_ids
+                        measured = [
+                            (
+                                tuple(row.tolist()),
+                                step_cache.get(tuple(row.tolist()), float("inf")),
+                            )
+                            for row in proposals
+                        ]
+                        improved = [
+                            item
+                            for item in measured
+                            if math.isfinite(item[1]) and item[1] < parent_loss
+                        ]
+                        if improved:
+                            refine_key = min(
+                                improved, key=lambda item: (item[1], item[0])
+                            )[0]
+                        else:
+                            refine_key = None
+                            refine_cursor += 1
+                finally:
+                    refine_usage += max(0.0, self._budget_usage() - usage_before)
+
+            step_str = (
+                tokenizer.decode_trigger(step_ids) if step_ids is not None else None
+            )
+            best.update(loss=step_loss, trigger_ids=step_ids, trigger_str=step_str)
+            self.log(
+                loss=step_loss,
+                trigger_str=step_str,
+                soft_loss=float(soft_losses.float().mean().item()),
+            )
 
         return best.to_result()
