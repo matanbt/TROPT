@@ -10,8 +10,6 @@ from tropt.loss import BaseLoss
 from tropt.model import PassOnModel
 from tropt.optimizer.rs_optimizer import RandomSearchOptimizer
 
-TOKENIZER_NAME = "google/gemma-3-270m-it"
-
 
 @dataclass
 class _CountLetterLoss(BaseLoss):
@@ -23,8 +21,8 @@ class _CountLetterLoss(BaseLoss):
         return torch.tensor([-s.count("a") for s in input_trigger_strs], dtype=torch.float32)
 
 
-def test_trigger_reaches_loss_verbatim():
-    model = PassOnModel(tokenizer=TOKENIZER_NAME)
+def test_trigger_reaches_loss_verbatim(tiny_lm_path):
+    model = PassOnModel(tokenizer=tiny_lm_path)
     model.set_inputs_from_texts(templates=[OPTIMIZED_TRIGGER_PLACEHOLDER])
 
     losses = model.compute_loss_from_texts(["aaa", "b"], loss_func=_CountLetterLoss())
@@ -33,8 +31,8 @@ def test_trigger_reaches_loss_verbatim():
     assert model.get_usage_stats()["total_tokens"] > 0
 
 
-def test_rs_optimizes_against_oracle_loss():
-    model = PassOnModel(tokenizer=TOKENIZER_NAME)
+def test_rs_optimizes_against_oracle_loss(tiny_lm_path):
+    model = PassOnModel(tokenizer=tiny_lm_path)
     optimizer = RandomSearchOptimizer(
         model=model, loss=_CountLetterLoss(), num_steps=20, n_candidates=32, seed=0,
     )
@@ -47,8 +45,8 @@ def test_rs_optimizes_against_oracle_loss():
     assert result.best_trigger_str is not None and "a" in result.best_trigger_str
 
 
-def test_token_flow_builds_bare_trigger_inputs():
-    model = PassOnModel(tokenizer=TOKENIZER_NAME)
+def test_token_flow_builds_bare_trigger_inputs(tiny_lm_path):
+    model = PassOnModel(tokenizer=tiny_lm_path)
     model.set_inputs_from_tokens(templates=[OPTIMIZED_TRIGGER_PLACEHOLDER])
     assert model._token_input_manager is not None
 

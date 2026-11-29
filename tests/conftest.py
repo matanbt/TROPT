@@ -7,22 +7,31 @@ content — small models + few steps make those flaky.
 """
 
 import pytest
+from huggingface_hub import snapshot_download
 
 from tropt.common import Targets
 from tropt.model import LMHFModel
 from tropt.model.huggingface import EncoderHFModel
 
 # Small real instruct LM. ~270M params; chat template + real tokenizer.
-TINY_LM_NAME = "google/gemma-3-270m-it"
+# Ungated mirror of the gated google/gemma-3-270m-it (same weights), so CI runs on
+# fork PRs need no HF token; pinned to a commit since it is a third-party upload.
+TINY_LM_NAME = "unsloth/gemma-3-270m-it"
+TINY_LM_REVISION = "23cf460f6bb16954176b3ddcc8d4f250501458a9"
 
 # Small sentence encoder. ~22M params.
 ENCODER_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 @pytest.fixture(scope="session")
-def tiny_lm():
+def tiny_lm_path():
+    return snapshot_download(TINY_LM_NAME, revision=TINY_LM_REVISION)
+
+
+@pytest.fixture(scope="session")
+def tiny_lm(tiny_lm_path):
     return LMHFModel(
-        model_name=TINY_LM_NAME,
+        model_name=tiny_lm_path,
         device="cpu",
         dtype="float32",
         use_prefix_cache=False,
