@@ -55,7 +55,7 @@ jobs:
       - name: Run tests
         env:
           # Optional — only needed if a fixture model is gated on HuggingFace.
-          # Set this in repo Settings → Secrets if `google/gemma-3-270m-it`
-          # or any other model used in tests requires gated access.
+          # Keep test models ungated: PRs from forks never receive repo secrets,
+          # so a gated model fails every fork PR (see tests/conftest.py).
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: uv run pytest -v
