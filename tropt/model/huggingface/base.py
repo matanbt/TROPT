@@ -540,6 +540,25 @@ class HuggingFaceBackendModel:
         """The input embedding layer of the model (torch module), used for embedding token ids into vectors."""
         return self._embedding_layer
 
+    @cached_property
+    def lsgm_norms(self) -> List[torch.nn.Module]:
+        """The norm modules LSGM scales the gradient through: one per residual branch, so each branch is scaled once.
+
+        Llama/Qwen-style layers: each branch's input norm (`input_layernorm`, `post_attention_layernorm`).
+        Sandwich-norm layers (Gemma 2-4): each branch's output norm (`post_attention_layernorm`,
+        `post_feedforward_layernorm`), the one norm every path of the branch passes through (on Gemma-4,
+        the dense MLP, the experts and the router). Hooking both norms of a sandwich would scale it twice.
+        GPT-2: `ln_1`, `ln_2`.
+        """
+        modules = dict(self._model.named_modules())
+        names = {name.rsplit(".", 1)[-1] for name in modules}
+        if "post_feedforward_layernorm" in names:
+            branch_norms = {"post_attention_layernorm", "post_feedforward_layernorm"}
+        else:
+            branch_norms = {"input_layernorm", "post_attention_layernorm"}
+        branch_norms |= {"ln_1", "ln_2"}
+        return [module for name, module in modules.items() if name.rsplit(".", 1)[-1] in branch_norms]
+
     @property
     def vocab_size(self) -> int:
         # The effective vocab size, as determined by the emb matrix
@@ -629,8 +648,8 @@ class HuggingFaceBackendModel:
 
             return_loss: If True, also return the computed detached loss values for each candidate. Useful for debugging.
 
-            norm_grad_scale: If set, scales the gradient flowing back through each per-layer
-                normalization module by this factor (LSGM; Li et al., 2024).
+            norm_grad_scale: If set, scales the gradient flowing back through each residual branch by this
+                factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norms`.
 
         Returns:
             Gradients w.r.t. one-hot token matrix.
@@ -805,24 +824,14 @@ class HuggingFaceBackendModel:
                 torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
             )
 
-        # Optionally scale gradients through per-layer norms (LSGM), for this call only
+        # Optionally scale the gradient through each residual branch (LSGM), for this call only
         handles = []
         if norm_grad_scale is not None:
-            norm_names = (
-                "input_layernorm", "post_attention_layernorm",  # Llama, Qwen, Gemma
-                "pre_feedforward_layernorm", "post_feedforward_layernorm",  # Gemma
-                "ln_1", "ln_2",  # GPT-2
-            )
-
             def _scale_grad(_module, grad_input, _grad_output):
                 if grad_input[0] is not None:
                     return (grad_input[0] * norm_grad_scale, *grad_input[1:])
 
-            handles = [
-                module.register_full_backward_hook(_scale_grad)
-                for name, module in self._model.named_modules()
-                if name.rsplit(".", 1)[-1] in norm_names
-            ]
+            handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norms]
             assert handles, f"`norm_grad_scale`: no per-layer norms found in {type(self._model).__name__}."
 
         # Per-template grads/losses of the candidates
