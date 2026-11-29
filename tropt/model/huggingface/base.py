@@ -541,7 +541,7 @@ class HuggingFaceBackendModel:
         return self._embedding_layer
 
     @cached_property
-    def lsgm_norms(self) -> List[torch.nn.Module]:
+    def lsgm_norm_modules(self) -> List[torch.nn.Module]:
         """The norm modules LSGM scales the gradient through: one per residual branch, so each branch is scaled once.
 
         Llama/Qwen-style layers: each branch's input norm (`input_layernorm`, `post_attention_layernorm`).
@@ -649,7 +649,7 @@ class HuggingFaceBackendModel:
             return_loss: If True, also return the computed detached loss values for each candidate. Useful for debugging.
 
             norm_grad_scale: If set, scales the gradient flowing back through each residual branch by this
-                factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norms`.
+                factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norm_modules`.
 
         Returns:
             Gradients w.r.t. one-hot token matrix.
@@ -831,7 +831,7 @@ class HuggingFaceBackendModel:
                 if grad_input[0] is not None:
                     return (grad_input[0] * norm_grad_scale, *grad_input[1:])
 
-            handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norms]
+            handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
             assert handles, f"`norm_grad_scale`: no per-layer norms found in {type(self._model).__name__}."
 
         # Per-template grads/losses of the candidates

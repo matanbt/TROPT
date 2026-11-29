@@ -38,6 +38,6 @@ def test_lsgm_hooks_one_norm_per_branch(tmp_path, arch):
     build, expected = ARCHS[arch]
     torch.manual_seed(0)
     lm = LMHFModel(model_name=str(tmp_path), loaded_model=build(_config(vocab_size)).eval(), use_prefix_cache=False)
-    names = [name for name, module in lm._model.named_modules() if any(module is m for m in lm.lsgm_norms)]
+    names = [name for name, module in lm._model.named_modules() if any(module is m for m in lm.lsgm_norm_modules)]
     assert len(names) == 2 * LAYERS
     assert {name.rsplit(".", 1)[-1] for name in names} == expected
