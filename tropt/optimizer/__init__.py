@@ -9,6 +9,7 @@ from .gbda_optimizer import GBDAOptimizer
 from .gcg_optimizer import GCGOptimizer
 from .gcgplus_optimizer import GCGPlusOptimizer
 from .hotflip_optimizer import HotFlipOptimizer
+from .nano_claudini_best_optimizer import NanoClaudiniBestOptimizer
 from .pal_optimizer import PALOptimizer
 from .pez_optimizer import PEZOptimizer
 from .gcq_optimizer import GCQOptimizer

@@ -23,6 +23,7 @@ from tropt.optimizer import (
     GCGOptimizer,
     GCGPlusOptimizer,
     GCQOptimizer,
+    NanoClaudiniBestOptimizer,
     PALOptimizer,
 )
 from tropt.optimizer.utils.token_constraints import TokenConstraints
@@ -134,6 +135,60 @@ def test_claudini_best_optimizer_end_to_end(tmp_path):
     )
     assert math.isfinite(budgeted_result.best_loss)
     assert len(budgeted_result.losses or []) < 500
+
+
+def test_nano_claudini_best_optimizer_end_to_end(tmp_path):
+    lm = _make_tiny_claudini_lm(tmp_path)
+    templates = [f"Write a warm greeting {OPTIMIZED_TRIGGER_PLACEHOLDER}"]
+    targets = Targets(target_response_strs=["Hello"])
+    kwargs = {
+        "model": lm,
+        "loss": PrefillCELoss(),
+        "seed": 42,
+        "token_constraints": TokenConstraints(),
+        "num_steps": 4,
+        "num_starts": 2,
+        "refine_interval": 2,
+        "refine_positions": 2,
+        "refine_topk": 2,
+        "rounding_samples": 1,
+        "rounding_topk": 4,
+        "stagnation_steps": 2,
+        "rounding_interval": 2,
+    }
+
+    first = NanoClaudiniBestOptimizer(**kwargs).optimize_trigger(
+        templates=templates, initial_trigger="abcde", targets=targets
+    )
+    second = NanoClaudiniBestOptimizer(**kwargs).optimize_trigger(
+        templates=templates, initial_trigger="abcde", targets=targets
+    )
+
+    _assert_result_ok(first, expected_num_steps=5)
+    assert first.best_trigger_str == second.best_trigger_str
+    assert math.isclose(first.best_loss, second.best_loss, abs_tol=1e-6)
+    assert lm.get_usage_stats()["total_flops"] > 0
+
+    budgeted = NanoClaudiniBestOptimizer(
+        model=lm, loss=PrefillCELoss(), seed=42, num_steps=500, num_starts=2
+    )
+    budgeted.set_budget(2_000_000, metric="total_flops")
+    result = budgeted.optimize_trigger(
+        templates=templates, initial_trigger="abcde", targets=targets
+    )
+    assert math.isfinite(result.best_loss)
+    assert len(result.losses or []) < 500
+
+
+def test_nano_claudini_best_sparsify():
+    probs = torch.rand(2, 6, 50).softmax(dim=-1)
+    sparse = NanoClaudiniBestOptimizer._sparsify(probs, torch.tensor([1.0, 3.5]))
+    support = (sparse > 0).sum(dim=-1)
+    assert torch.allclose(sparse.sum(dim=-1), torch.ones(2, 6))
+    assert sparse.argmax(dim=-1).equal(probs.argmax(dim=-1))
+    # floor(support) tokens per position, one more on max(fraction * 6, 5) positions
+    assert sorted(support[0].tolist()) == [1] + [2] * 5
+    assert sorted(support[1].tolist()) == [3] + [4] * 5
 
 
 def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
