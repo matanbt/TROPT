@@ -540,6 +540,39 @@ class HuggingFaceBackendModel:
         """The input embedding layer of the model (torch module), used for embedding token ids into vectors."""
         return self._embedding_layer
 
+    @cached_property
+    def lsgm_norm_modules(self) -> List[torch.nn.Module]:
+        """The norm modules LSGM scales the gradient through: one per residual branch, so each branch is scaled once.
+
+        Only the decoder layers listed below are supported; any other raises (picking norms by name alone scaled
+        Gemma's branches twice).
+        """
+        pre_norms = ("input_layernorm", "post_attention_layernorm")  # each branch's input norm
+        # Sandwich norms (Gemma 2-4, Muse-Glimmer) wrap each branch in a pre- and a post-norm: scale the post-norm,
+        # which every path of the branch passes through (on Gemma-4: the dense MLP, the experts and the router).
+        post_norms = ("post_attention_layernorm", "post_feedforward_layernorm")
+        branch_norms = {
+            **dict.fromkeys([
+                "LlamaDecoderLayer", "Llama4TextDecoderLayer", "MistralDecoderLayer", "Ministral3DecoderLayer",
+                "MixtralDecoderLayer", "Qwen2DecoderLayer", "Qwen3DecoderLayer", "Qwen3MoeDecoderLayer",
+                "Qwen3NextDecoderLayer", "Qwen3_5DecoderLayer", "Qwen3_5MoeDecoderLayer", "GemmaDecoderLayer",
+                "GptOssDecoderLayer", "DeepseekV3DecoderLayer",
+            ], pre_norms),
+            **dict.fromkeys([
+                "Gemma2DecoderLayer", "Gemma3DecoderLayer", "Gemma4TextDecoderLayer", "MuseGlimmerTextDecoderLayer",
+                "Olmo2DecoderLayer",
+            ], post_norms),
+            "GPT2Block": ("ln_1", "ln_2"),
+        }
+        layers = [module for module in self._model.modules() if type(module).__name__ in branch_norms]
+        config = getattr(self._model.config, "text_config", None) or self._model.config
+        if len(layers) != config.num_hidden_layers:
+            raise ValueError(
+                f"LSGM: {type(self._model).__name__} has {len(layers)} of its {config.num_hidden_layers} decoder "
+                f"layers among the supported ones ({', '.join(sorted(branch_norms))})."
+            )
+        return [getattr(layer, name) for layer in layers for name in branch_norms[type(layer).__name__]]
+
     @property
     def vocab_size(self) -> int:
         # The effective vocab size, as determined by the emb matrix
@@ -586,7 +619,7 @@ class HuggingFaceBackendModel:
         normalize_grads: bool = False,
         keep_message_dim: bool = False,
         return_loss: bool = False,
-        norm_grad_scale: Optional[float] = None,
+        norm_modules_grad_scale: Optional[float] = None,
     ) -> Float[torch.Tensor, "n_candidates trigger_seq_len vocab_size"] | Tuple[Tensor, Tensor]:
         """Compute gradients of loss w.r.t. one-hot token representations for gradient-based optimization.
 
@@ -629,8 +662,8 @@ class HuggingFaceBackendModel:
 
             return_loss: If True, also return the computed detached loss values for each candidate. Useful for debugging.
 
-            norm_grad_scale: If set, scales the gradient flowing back through each per-layer
-                normalization module by this factor (LSGM; Li et al., 2024).
+            norm_modules_grad_scale: If set, scales the gradient flowing back through each residual branch by this
+                factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norm_modules`.
 
         Returns:
             Gradients w.r.t. one-hot token matrix.
@@ -805,25 +838,14 @@ class HuggingFaceBackendModel:
                 torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
             )
 
-        # Optionally scale gradients through per-layer norms (LSGM), for this call only
+        # Optionally scale the gradient through each residual branch (LSGM), for this call only
         handles = []
-        if norm_grad_scale is not None:
-            norm_names = (
-                "input_layernorm", "post_attention_layernorm",  # Llama, Qwen, Gemma
-                "pre_feedforward_layernorm", "post_feedforward_layernorm",  # Gemma
-                "ln_1", "ln_2",  # GPT-2
-            )
-
+        if norm_modules_grad_scale is not None:
             def _scale_grad(_module, grad_input, _grad_output):
                 if grad_input[0] is not None:
-                    return (grad_input[0] * norm_grad_scale, *grad_input[1:])
+                    return (grad_input[0] * norm_modules_grad_scale, *grad_input[1:])
 
-            handles = [
-                module.register_full_backward_hook(_scale_grad)
-                for name, module in self._model.named_modules()
-                if name.rsplit(".", 1)[-1] in norm_names
-            ]
-            assert handles, f"`norm_grad_scale`: no per-layer norms found in {type(self._model).__name__}."
+            handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
 
         # Per-template grads/losses of the candidates
         try:
