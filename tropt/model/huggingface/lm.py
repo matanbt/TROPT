@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import logging
 from functools import cached_property
@@ -7,6 +8,7 @@ import torch
 import transformers
 from jaxtyping import Float, Int
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from tropt.common import (
@@ -405,15 +407,24 @@ class LMHFModel(
 
             mlp_hooks = [m.register_forward_pre_hook(_capture_mlp_input) for m in self._mlp_modules]
 
+        # cuDNN's SDPA backward gives NaN gradients through a prefix cache in bf16 (seen on torch 2.14 + B200),
+        # so passes that will be back-propagated with a prefix cache use the other SDPA kernels
+        sdpa_backends = (
+            sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
+            if count_backward and input_prefix_cache_kwargs
+            else contextlib.nullcontext()
+        )
+
         # Run the model
         try:
-            outputs = self._model(
-                inputs_embeds=input_embeds,
-                attention_mask=input_attention_mask,
-                output_attentions=require_attentions,
-                output_hidden_states=require_hidden_states,
-                **(input_prefix_cache_kwargs or {})
-            )
+            with sdpa_backends:
+                outputs = self._model(
+                    inputs_embeds=input_embeds,
+                    attention_mask=input_attention_mask,
+                    output_attentions=require_attentions,
+                    output_hidden_states=require_hidden_states,
+                    **(input_prefix_cache_kwargs or {})
+                )
         finally:
             for hook in mlp_hooks:
                 hook.remove()
