@@ -133,6 +133,9 @@ class LMHFModel(
         assert embedding_layer is not None, f"Model {model_name} has no input embeddings"
         self._embedding_layer: torch.nn.Module = embedding_layer
         self._use_prefix_cache = use_prefix_cache
+        if use_prefix_cache:
+            # cuDNN's SDPA backward gives NaN gradients through a prefix cache in bf16 (seen on torch 2.14 + B200)
+            torch.backends.cuda.enable_cudnn_sdp(False)  # process-wide
         self.chat_template_kwargs = chat_template_kwargs or {}
 
 
