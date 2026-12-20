@@ -94,6 +94,7 @@ class FLRTOptimizer(BaseOptimizer):
         """``initial_trigger=None`` starts from a single random allowed token (paper Sec. 6.3)."""
         tokenizer = self.model.tokenizer
         device = self.model.device
+        # Setup: register templates/targets once on the scorer (and the proposer)
         self.model.set_inputs_from_tokens(templates, targets)
         if self.proposal_model is not self.model:
             self.proposal_model.set_inputs_from_tokens(templates, targets)
@@ -101,6 +102,7 @@ class FLRTOptimizer(BaseOptimizer):
         blacklist_ids = self.token_constraints.get_blacklist_ids(
             tokenizer, self.proposal_model.vocab_size
         )
+        # Init: a single random allowed token, or the given trigger
         if initial_trigger is None:
             allowed = self.token_constraints.get_whitelist_ids(
                 tokenizer, self.model.vocab_size, device, return_tensor=True
@@ -112,29 +114,35 @@ class FLRTOptimizer(BaseOptimizer):
         init_loss = self.model.compute_loss_from_tokens(
             trigger_ids.unsqueeze(0), loss_func=self.loss_func
         )[0].item()
-        buffer = [(init_loss, trigger_ids)]  # (loss, ids), sorted by loss
+        buffer = [(init_loss, trigger_ids)]  # top-B (loss, ids), sorted by loss
         best = RunningBest()
         best.update(init_loss, trigger_ids, tokenizer.decode_trigger(trigger_ids))
         self.log(loss=init_loss, trigger_str=best.trigger_str)
 
         for step in self.track_steps(range(self.num_steps)):
+            # 1. Pop the best trigger from the buffer
             cur_loss, trigger_ids = buffer.pop(0)
+
+            # 2. Pick one edit type (delete / insert / swap / edge) and make k1 candidates
             edit = self._sample_edit(step, len(trigger_ids))
             candidates = self._make_candidates(trigger_ids, edit, blacklist_ids)
 
+            # 3. Drop candidates that don't survive a decode/encode round trip
             if self.use_retokenize:
                 keep = retokenize_mask([c.tolist() for c in candidates], tokenizer)
                 candidates = [c for c, ok in zip(candidates, keep) if ok]
 
-            # The popped trigger is not re-added (official code), unless nothing is left.
+            # 4. Score the candidates (one edit type per step -> equal lengths, one batch)
             step_loss, step_ids = cur_loss, trigger_ids
             if candidates:
-                # one edit type per step, so all candidates share a length
                 losses = self.model.compute_loss_from_tokens(
                     torch.stack(candidates), loss_func=self.loss_func
                 ).tolist()
                 buffer += list(zip(losses, candidates))
                 step_loss, step_ids = min(zip(losses, candidates), key=lambda x: x[0])
+
+            # 5. Keep the top-B; the popped trigger is not re-added (official code),
+            #    unless the buffer would be empty
             buffer = sorted(buffer, key=lambda x: x[0])[: self.buffer_size]
             buffer = buffer or [(cur_loss, trigger_ids)]
             step_str = tokenizer.decode_trigger(step_ids)
@@ -179,11 +187,13 @@ class FLRTOptimizer(BaseOptimizer):
         logits = self.proposal_model.compute_logits_from_tokens(
             padded.unsqueeze(0), return_trigger_logits_only=True
         )[0].float()  # (n + 1, vocab_size)
+        # Per position, k2 allowed tokens sampled (w/o replacement) from the proposal LM
         logits[:, blacklist_ids] = float("-inf")
         proposals = torch.multinomial(
             logits.softmax(dim=-1), self.k2, replacement=False
         )
 
+        # Per candidate: a random position, and one of that position's k2 proposals
         if edit == "swap":
             pos = torch.randint(n, (self.k1,))
         elif edit == "insert":
