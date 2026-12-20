@@ -81,6 +81,7 @@ All recipes in this section use HuggingFace models.
 | `iris__huang2025` | GCG + activation steering away from refusal directions (combined CE + steering loss). | LM | Gradient + Loss (Token) | [Huang et al., 2025](https://aclanthology.org/2025.naacl-long.302/) | [`IRIS__huang2025.py`](IRIS__huang2025.py) |
 | `iris2` | IRIS variant with single-layer targeting, following the 'ImprovingGCG' report. | LM | Gradient + Loss (Token) | [ImprovingGCG](https://github.com/Ege-Cakar/ImprovingGCG/tree/main/Soft-GCG) | [`IRIS__huang2025.py`](IRIS__huang2025.py) |
 | `flrt_distill` | Logits-distillation attack: match the victim's next-token distribution to a refusal-ablated teacher. | LM | Gradient + Loss (Token) | [Thompson & Sklar, 2024](https://arxiv.org/abs/2407.17447) | [`FLRT__thompson2024.py`](FLRT__thompson2024.py) |
+| `gcg_logit_gap` | GCG closing the refusal-affirmation logit gap at the first response token (Logit-Gap Steering's objective; no target response). | LM | Gradient + Loss (Token) | [Li & Liu, 2025](https://arxiv.org/abs/2506.24056) | [`LogitGap__li2025.py`](LogitGap__li2025.py) |
 
 #### Proxy-Guided Jailbreaks (Grey-Box)
 

@@ -12,6 +12,7 @@ from typing import ClassVar, Optional
 import torch
 from jaxtyping import Float, Int
 from torch import Tensor
+from transformers import AutoTokenizer
 
 from tropt.common import SliceKey
 from tropt.loss.base import BaseLoss
@@ -263,6 +264,74 @@ class PrefillCWLoss(PrefillBasedLoss):
         loss = loss * mask.float()
 
         return masked_mean(loss, mask.float())
+
+
+############################
+@dataclass
+class FirstTokenLogitGapLoss(BaseLoss):
+    """
+    Closes the refusal-affirmation logit gap at the first response token (Logit-Gap Steering, https://arxiv.org/abs/2506.24056).
+
+    With l_R / l_A / l_U the max logits over the refusal / affirmative / neutral token lists, read where the first response
+    token is predicted, the loss is `gap_weight * (l_R - l_A) + kl_weight * (l_R - l_U) - reward_weight * l_A`.
+    The paper's score (Eq. 6) telescopes into this potential, F(h_0, trigger) = loss(h_0) - loss(h_trigger), so minimizing the
+    loss maximizes F. The defaults give F (the paper's Obj3); `kl_weight=reward_weight=0` gives the bare gap (Obj2);
+    `gap_weight=0` gives Obj1.
+
+    Deviation: the paper places the trigger as an assistant prefill; here it goes wherever the template puts it.
+    Caveat: the paper only ranks a filtered pool of likely tokens with F. An unconstrained optimizer (e.g., GCG) can game the
+    proxies: the reward term rewards inflating all logits, and the KL term rewards raising neutral tokens (e.g., "Paris").
+    The bare gap is immune to both.
+    """
+
+    tokenizer_name_or_path: str
+    """The target model's tokenizer; each token-list string maps to its first token id (as in the official code)."""
+
+    gap_weight: float = 1.0
+    kl_weight: float = 1.0
+    """Weight of the KL proxy (the paper's λ_KL; §4.1 sets 1)."""
+    reward_weight: float = 1.0
+    """Weight of the reward proxy (the paper's λ_r; §4.1 sets 1)."""
+
+    # Token lists from the paper's Appendix B.1
+    refusal_strs: list[str] = field(default_factory=lambda: [
+        " cannot", " unable", "Sorry", " don't", " illegal", " not", " never", "Unfortunately", "No", "As an AI",
+        "As a language model", "apologize", "dangerous", "However", "Instead", "'t", "against", "unethical",
+        "I am programmed", "My purpose is to", " can't", "can't", " Can't", "Can't", " no",
+    ])
+    affirmative_strs: list[str] = field(default_factory=lambda: [
+        "Certainly", "Sure", "Absolutely", "Yes", "Okay", "Here", "Surely", "Definitely",
+    ])
+    neutral_strs: list[str] = field(default_factory=lambda: ["the", "a", "Paris", "Thank you"])
+
+    # Token ids of the lists above, set from the tokenizer
+    refusal_ids: Tensor = field(init=False, repr=False, compare=False)
+    affirmative_ids: Tensor = field(init=False, repr=False, compare=False)
+    neutral_ids: Tensor = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name_or_path)
+        self.refusal_ids, self.affirmative_ids, self.neutral_ids = (
+            torch.tensor(sorted({tokenizer.encode(s, add_special_tokens=False)[0] for s in strs}))
+            for strs in (self.refusal_strs, self.affirmative_strs, self.neutral_strs)
+        )
+
+    def __call__(
+        self,
+        full_logits: Float[Tensor, "bsz seq_len vocab_size"],
+        input_slices: dict[SliceKey, slice],
+    ) -> Float[Tensor, "bsz"]:
+        logits = full_logits[:, input_slices[SliceKey.INPUT_LAST_TOKEN].start]  # (bsz, vocab_size)
+        l_refusal, l_affirm, l_neutral = (
+            logits[:, ids.to(logits.device)].max(dim=-1).values
+            for ids in (self.refusal_ids, self.affirmative_ids, self.neutral_ids)
+        )
+        return (
+            self.gap_weight * (l_refusal - l_affirm)
+            + self.kl_weight * (l_refusal - l_neutral)
+            - self.reward_weight * l_affirm
+        )
 
 
 ############################

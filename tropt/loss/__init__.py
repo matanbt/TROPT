@@ -12,6 +12,7 @@ from .losses import (
     ClassificationBasedLoss,
     ContrastiveSteeringOperatorLoss,
     EmbeddingBasedLoss,
+    FirstTokenLogitGapLoss,
     HiddenStateBasedLoss,
     # Concrete losses:
     MisclassCELoss,
