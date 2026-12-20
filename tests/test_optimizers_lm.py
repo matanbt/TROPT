@@ -155,7 +155,7 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"merge_top_candidates": 3}])
+@pytest.mark.parametrize("kwargs", [{}, {"merge_top_candidates": 3}, {"norm_modules_grad_scale": 0.5}])
 def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
     optimizer = GCGPlusOptimizer(
         model=tiny_lm,
