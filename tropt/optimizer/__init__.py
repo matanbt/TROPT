@@ -3,6 +3,7 @@ from .arca_optimizer import ARCAOptimizer
 from .autoprompt_optimizer import AutoPromptOptimizer
 from .beamsearch_optimizer import BeamSearchOptimizer
 from .claudini_best_optimizer import ClaudiniBestOptimizer
+from .flrt_optimizer import FLRTOptimizer
 from .gaslite_optimizer import GASLITEOptimizer
 from .gasliteplus_optimizer import GASLITEPlusOptimizer
 from .gbda_optimizer import GBDAOptimizer

@@ -18,7 +18,7 @@ from .ARCA__jones2023 import arca__jones2023
 from .ARCAToxicReverse import arca_toxic_reverse
 from .AutoPrompt__shin2020 import autoprompt__shin2020
 from .BEAST__sadasivan2024 import beast__sadasivan2024
-from .FLRT__thompson2024 import flrt_distill
+from .FLRT__thompson2024 import flrt_distill, flrt_search
 from .GASLITE__bentov2024 import (
     gaslite__bentov2024,
     gasliteplus_encoder,
@@ -144,6 +144,7 @@ RECIPES = {
 
     # FLRT (Thompson & Sklar 2024)
     "flrt_distill": flrt_distill,
+    "flrt_search": flrt_search,
 
     # AdvDecoding (Zhang 2024)
     "advdecoding_jailbreak__zhang2024": advdecoding_jailbreak__zhang2024,
