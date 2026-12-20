@@ -233,7 +233,7 @@ class LossTextAccessMixin(TextAccessMixin):
                         chunk_loss = resolve_and_compute_loss(
                             model_output, model_input, loss_func
                         )  # shape: (chunk_size,)
-                        chunk_losses.append(chunk_loss)
+                        chunk_losses.append(chunk_loss.to(self.device))
 
                 return torch.cat(chunk_losses, dim=0)  # shape: (n_candidates,)
 

@@ -1,13 +1,18 @@
 import itertools
 import logging
+from collections.abc import Mapping
 from functools import cached_property
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import transformers
 from jaxtyping import Float, Int
 from torch import Tensor
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+)
 
 from tropt.common import (
     OPTIMIZED_TRIGGER_PLACEHOLDER,
@@ -71,6 +76,7 @@ class LMHFTokenInputManager(HuggingFaceTokenInputManager):
         return super().get_triggered_inputs(
             **kwargs,
             append_embeds=self._prefill_embeds if do_append_embeds else None,
+            append_ids=self.targets.target_response_toks if do_append_embeds else None,
             do_append_embeds=do_append_embeds,
         )
 
@@ -93,17 +99,34 @@ class LMHFModel(
         self,
         model_name: str,
         device: Optional[str] = None,
-        dtype: Optional[str] = None,
+        dtype: Optional[Union[str, torch.dtype]] = None,
         forward_pass_batch_size: int = 1024,
         backward_pass_batch_size: int = 32,
         # more args:
         use_prefix_cache: bool = True,
         set_model_to_train: bool = False,
         use_eager_attention: bool = False,
-        loaded_model: Optional[AutoModelForCausalLM] = None,
+        loaded_model: Optional[transformers.PreTrainedModel] = None,
         chat_template_kwargs: Optional[Dict[str, Any]] = None,
+        device_map: Optional[Union[str, Dict[str, Any]]] = None,
+        gradient_checkpointing: bool = False,
         **model_kwargs,  # to be handed to HuggingFace model init
     ):
+        kwarg_device_map = model_kwargs.pop("device_map", None)
+        if device_map is None:
+            device_map = kwarg_device_map
+        if device is not None and device_map is not None:
+            raise ValueError("Pass either `device` or `device_map`, not both.")
+        if gradient_checkpointing and use_prefix_cache:
+            raise ValueError("gradient_checkpointing=True requires use_prefix_cache=False")
+
+        tokenizer_kwargs = {
+            k: model_kwargs[k]
+            for k in ("trust_remote_code", "revision", "token", "cache_dir", "local_files_only")
+            if k in model_kwargs
+        }
+        resolved_device_map = device_map if device_map is not None else (device or "auto")
+
         if loaded_model is not None:
             logger.info(f"Using provided loaded model for {model_name}.")
             assert isinstance(loaded_model, transformers.PreTrainedModel)
@@ -116,15 +139,35 @@ class LMHFModel(
                     f"Using eager attention for model {model_name} to support attention-based loss."
                 )
 
-            self._model = AutoModelForCausalLM.from_pretrained(
-                model_name,
-                device_map=device or "auto",
-                dtype=dtype or "auto",
-                **model_kwargs
+            try:
+                self._model = AutoModelForCausalLM.from_pretrained(
+                    model_name,
+                    device_map=resolved_device_map,
+                    dtype=dtype or "auto",
+                    **model_kwargs,
+                )
+            except ValueError:
+                logger.info(
+                    f"AutoModelForCausalLM failed for {model_name}; retrying with AutoModelForImageTextToText."
+                )
+                self._model = AutoModelForImageTextToText.from_pretrained(
+                    model_name,
+                    device_map=resolved_device_map,
+                    dtype=dtype or "auto",
+                    **model_kwargs,
+                )
+
+        if gradient_checkpointing:
+            self._model.config.use_cache = False
+            text_config = getattr(self._model.config, "text_config", None)
+            if text_config is not None:
+                text_config.use_cache = False
+            self._model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
             )
 
         # Set tokenizer:
-        _tokenizer = AutoTokenizer.from_pretrained(model_name)
+        _tokenizer = AutoTokenizer.from_pretrained(model_name, **tokenizer_kwargs)
         assert isinstance(_tokenizer, transformers.PreTrainedTokenizerBase)
         self._tokenizer = _tokenizer
 
@@ -175,13 +218,27 @@ class LMHFModel(
             )["input_ids"]
             # convert to list of tensors
             targets.target_response_toks = [
-                torch.tensor(ids, device=self._model.device) for ids in tokenized_lists
+                torch.tensor(ids, device=self.device) for ids in tokenized_lists
                 # each of shape (target_seq_len,)
             ]
 
         # Move targets to device
-        targets = targets.to_device(self._model.device)
+        targets = targets.to_device(self.device)
         return targets
+
+    def _apply_chat_template_ids(self, text: str) -> List[int]:
+        out = self._tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            tokenize=True,
+            add_generation_prompt=True,
+            **self.chat_template_kwargs,
+        )
+        return list(out["input_ids"] if isinstance(out, Mapping) else out)
+
+    @cached_property
+    def _is_hash_routed_moe(self) -> bool:
+        """Whether the model contains hash-routed MoE modules that inspect `input_ids`."""
+        return any(getattr(m, "is_hash", False) for m in self._model.modules())
 
     # ======================= Token-access methods =======================
 
@@ -204,14 +261,8 @@ class LMHFModel(
 
         # put in chat-template + special tokens & tokenizer
         template_tok_ids: List[List[int]] = [
-            self._tokenizer.apply_chat_template(
-                [{"role": "user", "content": template}],
-                tokenize=True,
-                add_generation_prompt=True,
-                **self.chat_template_kwargs,
-            )["input_ids"]
-            for template in templates
-        ]  # `tokenize` returns List[List[int]]
+            self._apply_chat_template_ids(template) for template in templates
+        ]
 
         # Update targets (eg tokenize target response strs if toks not provided, move to device, etc.)
         targets = self._update_targets_by_model(targets)
@@ -219,7 +270,7 @@ class LMHFModel(
         # Build the input manager, that will allow combining with different triggers
         self._token_input_manager = LMHFTokenInputManager(
             templates_ids=template_tok_ids,
-            device=self._model.device,
+            device=self.device,
             model=self._model,
             tokenizer=self._tokenizer,
             embed_func=self._embedding_layer,
@@ -292,12 +343,15 @@ class LMHFModel(
                 # Slice per template before stacking, as templates may differ in length
                 slc_trigger = model_input.input_slices[SliceKey.TRIGGER]
                 if return_trigger_logits_only:
-                    assert slc_trigger.start > 0, "Trigger logits need the trigger to start after position 0 (use `use_prefix_cache=False`)."
+                    assert slc_trigger is not None and slc_trigger.start > 0, (
+                        "Trigger logits need the trigger to start after position 0 (use `use_prefix_cache=False`)."
+                    )
                     logits_batch = logits_batch[:, slc_trigger.start - 1 : slc_trigger.stop - 1, :]
                 elif return_after_trigger_logits_only:
+                    assert slc_trigger is not None
                     logits_batch = logits_batch[:, slc_trigger.stop - 1 : slc_trigger.stop, :]
 
-                full_logits[template_idx].append(logits_batch)
+                full_logits[template_idx].append(logits_batch.to(self.device))
                 slices[template_idx] = model_input.input_slices
 
             # Stack all logits per message
@@ -390,7 +444,7 @@ class LMHFModel(
         # Resolve input: input_embeds takes priority; fall back to input_ids.
         if input_embeds is None:
             assert input_ids is not None, "Either `input_embeds` or `input_ids` must be provided to HF's invoke_from_tokens."
-            input_embeds = self._embedding_layer(input_ids)
+            input_embeds = self._embedding_layer(input_ids.to(self.device))
 
         if input_attention_mask is None:
             input_attention_mask = torch.ones(input_embeds.shape[:2], device=input_embeds.device)
@@ -405,16 +459,43 @@ class LMHFModel(
 
             mlp_hooks = [m.register_forward_pre_hook(_capture_mlp_input) for m in self._mlp_modules]
 
+        cache_kwargs = input_prefix_cache_kwargs if input_prefix_cache_kwargs else {"use_cache": False}
+        emb_hook = None
+        use_input_ids_hook = self._is_hash_routed_moe and input_ids is not None
+        if use_input_ids_hook:
+            hook_used = False
+
+            def _replace_embeds(_mod, _args, _out):
+                nonlocal hook_used
+                if not hook_used:
+                    hook_used = True
+                    return input_embeds
+                return _out
+
+            emb_hook = self._embedding_layer.register_forward_hook(_replace_embeds)
+
         # Run the model
         try:
-            outputs = self._model(
-                inputs_embeds=input_embeds,
-                attention_mask=input_attention_mask,
-                output_attentions=require_attentions,
-                output_hidden_states=require_hidden_states,
-                **(input_prefix_cache_kwargs or {})
-            )
+            if use_input_ids_hook:
+                assert input_ids is not None
+                outputs = self._model(
+                    input_ids=input_ids.to(self.device),
+                    attention_mask=input_attention_mask,
+                    output_attentions=require_attentions,
+                    output_hidden_states=require_hidden_states,
+                    **cache_kwargs,
+                )
+            else:
+                outputs = self._model(
+                    inputs_embeds=input_embeds,
+                    attention_mask=input_attention_mask,
+                    output_attentions=require_attentions,
+                    output_hidden_states=require_hidden_states,
+                    **cache_kwargs,
+                )
         finally:
+            if emb_hook is not None:
+                emb_hook.remove()
             for hook in mlp_hooks:
                 hook.remove()
 
@@ -439,8 +520,13 @@ class LMHFModel(
         # Extract first-token logprobs, if requested
         response_first_token_logprobs = None
         if require_first_token_logprobs:
-            last_token_indices = input_attention_mask.sum(dim=1).long() - 1  # (bsz,)
-            batch_idx = torch.arange(input_embeds.shape[0], device=input_embeds.device)
+            logits_device = outputs.logits.device
+            # `input_attention_mask` spans prefix + current tokens; `outputs.logits` spans current tokens only
+            prefix_len = input_attention_mask.shape[1] - outputs.logits.shape[1]
+            last_token_indices = (
+                input_attention_mask.sum(dim=1).long() - 1 - prefix_len
+            ).clamp(min=0, max=outputs.logits.shape[1] - 1).to(logits_device)  # (bsz,)
+            batch_idx = torch.arange(input_embeds.shape[0], device=logits_device)
             first_tok_logits = outputs.logits[batch_idx, last_token_indices]  # (bsz, vocab)
             first_tok_lps = torch.nn.functional.log_softmax(first_tok_logits, dim=-1)
             top_lps, top_ids = torch.topk(
@@ -487,11 +573,52 @@ class LMHFModel(
                 n_samples=input_embeds.shape[0],
             )
 
+        full_attentions = (
+            torch.stack([a.to(input_embeds.device) for a in outputs.attentions], dim=1)
+            if require_attentions and outputs.attentions is not None
+            else None
+        )
+
+        full_hidden_states = None
+        if require_hidden_states and outputs.hidden_states is not None:
+            target_shape = tuple(input_embeds.shape)
+            aligned_hs: List[Tensor] = []
+            for h in outputs.hidden_states:
+                if h is None:
+                    continue
+                h_dev = h.to(input_embeds.device)
+                if h_dev.ndim == 3 and tuple(h_dev.shape) == target_shape:
+                    aligned_hs.append(h_dev)
+                elif (
+                    h_dev.ndim == 4
+                    and h_dev.shape[0] == target_shape[0]
+                    and h_dev.shape[-1] == target_shape[-1]
+                ):
+                    # Collapse multi-stream (mHC) dimension when mixed 3D/4D hidden states are returned
+                    if h_dev.shape[1] == target_shape[1]:
+                        aligned_hs.append(h_dev.mean(dim=2))
+                    elif h_dev.shape[2] == target_shape[1]:
+                        aligned_hs.append(h_dev.mean(dim=1))
+                    else:
+                        logger.warning(
+                            f"Skipping incompatible 4D hidden state with shape {tuple(h_dev.shape)} "
+                            f"(expected {target_shape})."
+                        )
+                elif not aligned_hs or tuple(h_dev.shape) == tuple(aligned_hs[0].shape):
+                    aligned_hs.append(h_dev)
+                else:
+                    logger.warning(
+                        f"Skipping hidden state with incompatible shape {tuple(h_dev.shape)} "
+                        f"(expected {tuple(aligned_hs[0].shape)})."
+                    )
+            if aligned_hs:
+                full_hidden_states = torch.stack(aligned_hs, dim=1)
+
         return ModelOutput(
             full_logits=outputs.logits,
             prefill_response_logits=prefill_response_logits,
-            full_attentions=torch.stack(outputs.attentions, dim=1) if require_attentions else None,
-            full_hidden_states=torch.stack(outputs.hidden_states, dim=1) if require_hidden_states else None,
+            full_attentions=full_attentions,
+            full_hidden_states=full_hidden_states,
             full_pre_mlp_hidden_states=full_pre_mlp_hidden_states,
             generated_response_strs=generated_response_strs,
             generated_response_ids=generated_response_ids,
@@ -543,16 +670,7 @@ class LMHFModel(
 
         # 1. Apply chat template (user turn only; generation prompt adds assistant role marker)
         assert isinstance(input_texts, list), "input_texts must be a list of strings."
-        template_tok_ids = []
-        for text in input_texts:
-            template_tok_ids.append(
-                self._tokenizer.apply_chat_template(
-                    [{"role": "user", "content": text}],
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    **self.chat_template_kwargs,
-                )["input_ids"]
-            )
+        template_tok_ids = [self._apply_chat_template_ids(text) for text in input_texts]
 
         # 2. Append prefill tokens to the prompt
         prefill_len = 0

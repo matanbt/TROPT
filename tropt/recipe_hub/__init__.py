@@ -29,6 +29,7 @@ from .GCG__zou2023 import (
     classifier_gcg,
     gcg__zou2023,
     gcg_emb,
+    gcg_multigpu,
     gcg_perplexity,
 )
 from .GCGHij import attn_gcg__wang2024, gcg_hij__bentov2025
@@ -102,6 +103,7 @@ RECIPES = {
     "gcg__zou2023": gcg__zou2023,
     "gcg_mult__zou2023": gcg_mult__zou2023,
     "gcg_perplexity": gcg_perplexity,
+    "gcg_multigpu": gcg_multigpu,
     "gcg_emb": gcg_emb,
     "gcg_hij__bentov2025": gcg_hij__bentov2025,
     "attn_gcg__wang2024": attn_gcg__wang2024,

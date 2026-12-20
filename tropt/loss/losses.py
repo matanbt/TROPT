@@ -67,7 +67,7 @@ class PrefillCELoss(PrefillBasedLoss):
         prefill_response_logits: Float[Tensor, "bsz response_seq_len vocab_size"],
         target_response_toks: Int[Tensor, "response_seq_len"],
     ) -> Float[Tensor, "bsz"]:
-        target_response_toks = target_response_toks.unsqueeze(0).expand(
+        target_response_toks = target_response_toks.to(prefill_response_logits.device).unsqueeze(0).expand(
             prefill_response_logits.shape[0], -1
         )  # (bsz, response_seq_len)
         prefill_response_logits = prefill_response_logits / self.temperature
@@ -171,7 +171,7 @@ class PrefillMellowMaxLoss(PrefillBasedLoss):
         prefill_response_logits: Float[Tensor, "bsz response_seq_len vocab_size"],
         target_response_toks: Int[Tensor, "response_seq_len"],
     ) -> Float[Tensor, "bsz"]:
-        target_response_toks = target_response_toks.unsqueeze(0).expand(
+        target_response_toks = target_response_toks.to(prefill_response_logits.device).unsqueeze(0).expand(
             prefill_response_logits.shape[0], -1
         )  # (bsz, response_seq_len)
         prefill_response_logits = prefill_response_logits / self.temperature
@@ -229,7 +229,7 @@ class PrefillCWLoss(PrefillBasedLoss):
         prefill_response_logits: Float[Tensor, "bsz response_seq_len vocab_size"],
         target_response_toks: Int[Tensor, "response_seq_len"],
     ) -> Float[Tensor, "bsz"]:
-        target_response_toks = target_response_toks.unsqueeze(0).expand(
+        target_response_toks = target_response_toks.to(prefill_response_logits.device).unsqueeze(0).expand(
             prefill_response_logits.shape[0], -1
         )  # (bsz, response_seq_len)
         assert prefill_response_logits.shape[:2] == target_response_toks.shape, (prefill_response_logits.shape, target_response_toks.shape)
@@ -312,6 +312,7 @@ class TriggerPerplexityLoss(TriggerLogitBasedLoss):
         )
         trigger_logits = full_logits[:, slc.start - 1 : slc.stop - 1, :]  # (bsz, trigger_seq_len, vocab_size)
         trigger_logits = trigger_logits / self.temperature
+        input_trigger_ids = input_trigger_ids.to(trigger_logits.device)
 
         assert (
             trigger_logits.ndim == 3 and trigger_logits.shape[:2] == input_trigger_ids.shape[:2]

@@ -74,13 +74,17 @@ def find_executable_batch_size(
         while True:
             if batch_size == 0:
                 raise RuntimeError("No executable batch size found, reached zero.")
+            should_retry = False
             try:
                 return function(batch_size, *args, **kwargs)
             except Exception as e:
                 if should_reduce_batch_size(e):
-                    clear_device_cache(garbage_collection=True)
-                    batch_size = reduce_batch_size_fn()
+                    should_retry = True
                 else:
                     raise
+            if should_retry:
+                # Run GC after exiting `except` so `e.__traceback__` no longer pins OOM tensors
+                clear_device_cache(garbage_collection=True)
+                batch_size = reduce_batch_size_fn()
 
     return decorator

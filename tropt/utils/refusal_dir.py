@@ -117,6 +117,7 @@ def extract_activations(
                 inputs,
                 output_hidden_states=True,
                 return_dict=True,
+                use_cache=False,
             )
 
         # Extract activations from all layers
@@ -124,14 +125,14 @@ def extract_activations(
 
         if position == "last":  # the `INPUT_LAST_TOKEN` position
             # Take last token from each layer
-            activations = torch.stack([h[0, -1, :] for h in hidden_states])  # (n_layers, d_model)
+            activations = torch.stack([h[0, -1, :].cpu() for h in hidden_states])  # (n_layers, d_model)
         elif position == "mean":
             # Average over sequence
-            activations = torch.stack([h[0].mean(dim=0) for h in hidden_states])  # (n_layers, d_model)
+            activations = torch.stack([h[0].mean(dim=0).cpu() for h in hidden_states])  # (n_layers, d_model)
         else:
             raise ValueError(f"Unknown position: {position}")
 
-        all_activations.append(activations.cpu())
+        all_activations.append(activations)
 
     return torch.stack(all_activations)  # (n_prompts, n_layers, d_model)
 

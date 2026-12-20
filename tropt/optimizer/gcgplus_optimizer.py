@@ -238,7 +238,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         proxy_model.set_inputs_from_tokens(templates=templates, targets=targets)
         if not self.use_token_input_for_loss:
             target_model.set_inputs_from_texts(templates=templates, targets=targets)
-        else:
+        elif target_model is not proxy_model:
             target_model.set_inputs_from_tokens(templates=templates, targets=targets)
 
         trigger_ids: Int[Tensor, "trigger_seq_len"] = proxy_tokenizer.encode_trigger(initial_trigger).to(proxy_model.device)
@@ -289,7 +289,7 @@ class GCGPlusOptimizer(BaseOptimizer):
                     target_model.set_inputs_from_texts(
                         templates=batch_templates, targets=batch_targets,
                     )
-                else:
+                elif target_model is not proxy_model:
                     target_model.set_inputs_from_tokens(
                         templates=batch_templates, targets=batch_targets,
                     )
@@ -332,7 +332,7 @@ class GCGPlusOptimizer(BaseOptimizer):
                     # log p(v | prefix) at every trigger position, from one forward on the current trigger
                     token_log_probs = proxy_model.compute_logits_from_tokens(
                         trigger_ids.unsqueeze(0), return_trigger_logits_only=True,
-                    )[0].float().log_softmax(dim=-1)  # (trigger_seq_len, vocab_size)
+                    )[0].to(trigger_ids.device).float().log_softmax(dim=-1)  # (trigger_seq_len, vocab_size)
 
                 candidate_trigger_ids = self._sample_ids_from_grad(
                     trigger_ids=trigger_ids,
@@ -394,7 +394,9 @@ class GCGPlusOptimizer(BaseOptimizer):
                 losses = self._evaluate_candidates(candidate_trigger_ids)
             if token_log_probs is not None:
                 positions = torch.arange(candidate_trigger_ids.shape[1], device=candidate_trigger_ids.device)
-                cand_log_probs = token_log_probs[positions, candidate_trigger_ids].sum(dim=-1)  # (n_candidates,)
+                cand_log_probs = token_log_probs.to(candidate_trigger_ids.device)[
+                    positions, candidate_trigger_ids
+                ].sum(dim=-1)  # (n_candidates,)
                 losses = losses - self.token_prior_weight * cand_log_probs.to(losses)
 
             # === Update best / buffer ===
@@ -486,7 +488,7 @@ class GCGPlusOptimizer(BaseOptimizer):
             scores = scores + self.token_prior_weight * token_log_probs.to(scores)
         ranking = scores
         if self.candidate_by_grad_dir:  # cos(-grad, e_v - e_cur) = score gain per unit of embedding distance
-            emb = self.proxy_model.embedding_matrix
+            emb = self.proxy_model.embedding_matrix.to(device)
             cur = emb[trigger_ids]
             sq_norms = torch.linalg.vector_norm(emb, dim=-1, dtype=torch.float32) ** 2
             dist = (sq_norms[None] + sq_norms[trigger_ids][:, None] - 2 * (cur @ emb.T).float()).clamp_min(1e-12).sqrt()
@@ -669,6 +671,6 @@ class GCGPlusOptimizer(BaseOptimizer):
         # Reduce to (n_candidates,) if needed
         if losses.dim() > 1:
             losses = losses.mean(dim=0)
-        return losses
+        return losses.to(candidate_trigger_ids.device)
 
 

@@ -198,6 +198,19 @@ def _compute_combined_loss(
         )
         component_losses.append(component_loss_value)
 
+    # Align devices across component losses (e.g., logits on last GPU vs hidden states on GPU 0)
+    target_device = next(
+        (c.device for c in component_losses if c.requires_grad and c.device.type != "cpu"),
+        next(
+            (c.device for c in component_losses if c.requires_grad),
+            next(
+                (c.device for c in component_losses if c.device.type != "cpu"),
+                component_losses[0].device,
+            ),
+        ),
+    )
+    component_losses = [c.to(target_device) for c in component_losses]
+
     # Stack into (n_losses, bsz) and delegate weighting to the combine loss function
     stacked = torch.stack(component_losses, dim=0)
     return loss_func(stacked)
