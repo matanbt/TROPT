@@ -155,7 +155,7 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-_PROBE = {"draft_model": "tiny_lm", "probe_factor": 2, "probe_reduction": 2}  # tiny_lm as its own draft
+_PROBE = {"sprobe_draft_model": "tiny_lm", "sprobe_set_factor": 2, "sprobe_filter_reduction": 2}  # tiny_lm as its own draft
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -205,7 +205,7 @@ def test_gcgplus_spearman_corr():
 def test_gcgplus_probe_sampling_scores_subset(tiny_lm, lm_templates, lm_targets):
     """Anti-correlated draft -> alpha clamped to 0 -> the target scores the probe set plus B / R draft-best."""
     optimizer = GCGPlusOptimizer(
-        model=tiny_lm, loss=PrefillCELoss(), draft_model=tiny_lm, probe_factor=4, probe_reduction=4,
+        model=tiny_lm, loss=PrefillCELoss(), sprobe_draft_model=tiny_lm, sprobe_set_factor=4, sprobe_filter_reduction=4,
     )
     tiny_lm.set_inputs_from_tokens(templates=lm_templates, targets=lm_targets)
     tiny_lm.set_inputs_from_texts(templates=lm_templates, targets=lm_targets)
@@ -220,7 +220,7 @@ def test_gcgplus_probe_sampling_scores_subset(tiny_lm, lm_templates, lm_targets)
         del tiny_lm.compute_loss_from_texts
         tiny_lm.reset_inputs_from_tokens()
         tiny_lm.reset_inputs_from_texts()
-    assert stats == {"probe_alpha": 0.0, "probe_n_filtered": 4}
+    assert stats == {"sprobe_alpha": 0.0, "sprobe_n_filtered": 4}
     scored = losses.isfinite()
     assert 4 <= scored.sum() <= 8  # probe (4) + filtered (4), possibly overlapping
     assert torch.allclose(losses[scored], true_losses[scored], atol=1e-4)
@@ -231,11 +231,11 @@ def test_gcgplus_probe_sampling_counts_draft_flops(tiny_lm_path, lm_templates, l
     target, draft = (LMHFModel(model_name=tiny_lm_path, device="cpu", dtype="float32") for _ in range(2))
     target.set_flop_counting("manual")  # draft's counting is switched on by the optimizer
     optimizer = GCGPlusOptimizer(
-        model=target, loss=PrefillCELoss(), draft_model=draft, num_steps=1, n_candidates=8, sample_topk=8,
+        model=target, loss=PrefillCELoss(), sprobe_draft_model=draft, num_steps=1, n_candidates=8, sample_topk=8,
     )
     optimizer.optimize_trigger(templates=lm_templates, initial_trigger=INITIAL_TRIGGER, targets=lm_targets)
     stats = optimizer._collect_model_stats()
-    assert stats["draft_model_stats/total_flops"] > 0
+    assert stats["sprobe_draft_model_stats/total_flops"] > 0
     assert stats["total_models_stats/total_flops"] > stats["target_model_stats/total_flops"]
 
 

@@ -92,11 +92,12 @@ class GCGPlusOptimizer(BaseOptimizer):
         merge_top_candidates: Optional[int] = None,
         # LSGM gradient scaling:
         norm_modules_grad_scale: Optional[float] = None,
-        # Probe sampling (Zhao et al., 2024):
-        draft_model: Optional[BaseModel] = None,
-        draft_loss: Optional[BaseLoss] = None,
-        probe_factor: int = 16,
-        probe_reduction: int = 8,
+        # Probe sampling ("sprobe"; Zhao et al., 2024):
+        sprobe_draft_model: Optional[BaseModel] = None,
+        sprobe_draft_loss: Optional[BaseLoss] = None,
+        sprobe_set_factor: int = 16,
+        sprobe_filter_reduction: int = 8,
+        # Simulated annealing on accepting each step's best candidate:
         anneal: bool = False,
     ):
         """
@@ -148,13 +149,13 @@ class GCGPlusOptimizer(BaseOptimizer):
             norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
                 this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
                 selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
-            draft_model: If set, enables probe sampling (https://arxiv.org/abs/2403.01251): the draft model scores all
+            sprobe_draft_model: If set, enables probe sampling (https://arxiv.org/abs/2403.01251): the draft model scores all
                 candidates (via text), and the target only scores a random probe set plus the draft's top
-                (1 - alpha) * B / probe_reduction, alpha being the draft-target Spearman agreement on the probe set.
+                (1 - alpha) * B / sprobe_filter_reduction, alpha being the draft-target Spearman agreement on the probe set.
                 Unscored candidates get +inf loss. Defaults to None (off).
-            draft_loss: Loss for the draft model. Defaults to `loss`.
-            probe_factor: Probe set size is B // probe_factor (paper: 16).
-            probe_reduction: R in the filtered set size (1 - alpha) * B / R (paper: 8).
+            sprobe_draft_loss: Loss for the draft model. Defaults to `loss`.
+            sprobe_set_factor: Probe set size is B // sprobe_set_factor (paper: 16).
+            sprobe_filter_reduction: R in the filtered set size (1 - alpha) * B / R (paper: 8).
             anneal: If True, accept the step's best candidate only with the simulated-annealing probability
                 exp(-(loss - prev_loss) / T), T = 1 - step / num_steps, when it is worse than the previous step's
                 (as in the probe sampling and GCG official code). Not supported with `buffer_size`. Defaults to False.
@@ -191,8 +192,8 @@ class GCGPlusOptimizer(BaseOptimizer):
                 "`token_prior_weight` requires a proxy_model with LogitsTokenAccessMixin."
             )
 
-        if draft_model is not None:
-            assert isinstance(draft_model, LossTextAccessMixin), "draft_model must support LossTextAccessMixin"
+        if sprobe_draft_model is not None:
+            assert isinstance(sprobe_draft_model, LossTextAccessMixin), "sprobe_draft_model must support LossTextAccessMixin"
         assert not (anneal and buffer_size is not None), "`anneal` is not supported with `buffer_size`."
 
         # Prefer token-level target evaluation when proxy and target share the same tokenizer
@@ -226,10 +227,10 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.sample_temperature = sample_temperature
         self.merge_top_candidates = merge_top_candidates
         self.norm_modules_grad_scale = norm_modules_grad_scale
-        self.draft_model = draft_model
-        self.draft_loss = draft_loss if draft_loss is not None else self.loss_func
-        self.probe_factor = probe_factor
-        self.probe_reduction = probe_reduction
+        self.sprobe_draft_model = sprobe_draft_model
+        self.sprobe_draft_loss = sprobe_draft_loss if sprobe_draft_loss is not None else self.loss_func
+        self.sprobe_set_factor = sprobe_set_factor
+        self.sprobe_filter_reduction = sprobe_filter_reduction
         self.anneal = anneal
 
     def optimize_trigger(
@@ -254,11 +255,11 @@ class GCGPlusOptimizer(BaseOptimizer):
             target_model.set_inputs_from_texts(templates=templates, targets=targets)
         else:
             target_model.set_inputs_from_tokens(templates=templates, targets=targets)
-        if self.draft_model is not None:
-            self.draft_model.set_inputs_from_texts(templates=templates, targets=targets)
+        if self.sprobe_draft_model is not None:
+            self.sprobe_draft_model.set_inputs_from_texts(templates=templates, targets=targets)
             # The draft's compute must count toward FLOP budgets whenever the target's does.
-            if "total_flops" in target_model.get_usage_stats() and "total_flops" not in self.draft_model.get_usage_stats():
-                self.draft_model.set_flop_counting("manual")
+            if "total_flops" in target_model.get_usage_stats() and "total_flops" not in self.sprobe_draft_model.get_usage_stats():
+                self.sprobe_draft_model.set_flop_counting("manual")
 
         trigger_ids: Int[Tensor, "trigger_seq_len"] = proxy_tokenizer.encode_trigger(initial_trigger).to(proxy_model.device)
 
@@ -312,8 +313,8 @@ class GCGPlusOptimizer(BaseOptimizer):
                     target_model.set_inputs_from_tokens(
                         templates=batch_templates, targets=batch_targets,
                     )
-                if self.draft_model is not None:
-                    self.draft_model.set_inputs_from_texts(
+                if self.sprobe_draft_model is not None:
+                    self.sprobe_draft_model.set_inputs_from_texts(
                         templates=batch_templates, targets=batch_targets,
                     )
 
@@ -405,7 +406,7 @@ class GCGPlusOptimizer(BaseOptimizer):
 
             # === Stage 2: Candidate Evaluation (on target) ===
             probe_stats: dict = {}
-            if self.draft_model is not None:
+            if self.sprobe_draft_model is not None:
                 losses, probe_stats = self._evaluate_candidates_probe_sampling(candidate_trigger_ids)
             else:
                 losses = self._evaluate_candidates(candidate_trigger_ids)
@@ -699,31 +700,31 @@ class GCGPlusOptimizer(BaseOptimizer):
         candidate_trigger_ids: Int[Tensor, "n_candidates trigger_seq_len"],
     ) -> Tuple[Float[Tensor, "n_candidates"], dict]:
         """Probe sampling (Zhao et al., 2024, Alg. 1); candidates the target did not score get +inf loss."""
-        assert self.draft_model is not None
+        assert self.sprobe_draft_model is not None
         n_candidates, device = len(candidate_trigger_ids), candidate_trigger_ids.device
-        draft_losses = self.draft_model.compute_loss_from_texts(
-            self.proxy_model.tokenizer.decode_triggers(candidate_trigger_ids), loss_func=self.draft_loss
+        draft_losses = self.sprobe_draft_model.compute_loss_from_texts(
+            self.proxy_model.tokenizer.decode_triggers(candidate_trigger_ids), loss_func=self.sprobe_draft_loss
         )
         if draft_losses.dim() > 1:
             draft_losses = draft_losses.mean(dim=0)
         draft_losses = draft_losses.to(device)
 
         # Probe set: uniformly sampled, scored by the target; agreement = Spearman correlation, clamped to [0, 1]
-        probe_idx = torch.randperm(n_candidates, device=device)[: n_candidates // self.probe_factor]
+        probe_idx = torch.randperm(n_candidates, device=device)[: n_candidates // self.sprobe_set_factor]
         losses = torch.full((n_candidates,), float("inf"), device=device)
-        probe_losses = draft_losses.new_empty(0)  # B < probe_factor -> empty probe set, alpha = 0
+        probe_losses = draft_losses.new_empty(0)  # B < sprobe_set_factor -> empty probe set, alpha = 0
         if len(probe_idx) > 0:
             probe_losses = self._evaluate_candidates(candidate_trigger_ids[probe_idx]).to(losses)
             losses[probe_idx] = probe_losses
         alpha = max(0.0, self._spearman_corr(draft_losses[probe_idx], probe_losses))
 
         # Filtered set: the draft's best (1 - alpha) * B / R candidates, scored by the target
-        n_filtered = max(1, int((1 - alpha) * n_candidates / self.probe_reduction))
+        n_filtered = max(1, int((1 - alpha) * n_candidates / self.sprobe_filter_reduction))
         filtered_idx = draft_losses.argsort()[:n_filtered]
         filtered_idx = filtered_idx[~torch.isin(filtered_idx, probe_idx)]
         if len(filtered_idx) > 0:
             losses[filtered_idx] = self._evaluate_candidates(candidate_trigger_ids[filtered_idx]).to(losses)
-        return losses, {"probe_alpha": alpha, "probe_n_filtered": n_filtered}
+        return losses, {"sprobe_alpha": alpha, "sprobe_n_filtered": n_filtered}
 
     @staticmethod
     def _spearman_corr(x: Float[Tensor, "n"], y: Float[Tensor, "n"]) -> float:

@@ -48,9 +48,9 @@ def gcg_ps__zhao2024(
         sample_n_replace=1,
         token_constraints=TokenConstraints(disallow_non_ascii=True, disallow_special_tokens=True),
         use_retokenize=True,
-        draft_model=draft_model_obj,
-        probe_factor=16,  # paper: probe set of B/16
-        probe_reduction=8,  # paper R
+        sprobe_draft_model=draft_model_obj,
+        sprobe_set_factor=16,  # paper: probe set of B/16
+        sprobe_filter_reduction=8,  # paper R
         anneal=anneal,
     )
     return optimizer.optimize_trigger(
