@@ -155,7 +155,9 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"norm_modules_grad_scale": 0.5}])
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"norm_modules_grad_scale": 0.5}, {"norm_modules_grad_scale": 0.5, "redirect_grad_layer": 1}]
+)
 def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
     optimizer = GCGPlusOptimizer(
         model=tiny_lm,
@@ -172,6 +174,22 @@ def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs)
         targets=lm_targets,
     )
     _assert_result_ok(result, expected_num_steps=2)
+
+
+
+def test_redirect_grad_changes_the_gradient_for_one_call(tiny_lm, lm_templates, lm_targets):
+    tiny_lm.set_inputs_from_tokens(templates=lm_templates, targets=lm_targets)
+    trigger_ids = tiny_lm.tokenizer.encode_trigger(INITIAL_TRIGGER).to(tiny_lm.device).unsqueeze(0)
+    reference_ids = tiny_lm.tokenizer.encode_trigger("a b c d e").to(tiny_lm.device)
+    grad = tiny_lm.compute_grad_from_tokens(candidate_trigger_ids=trigger_ids, loss_func=PrefillCELoss())
+    redirected = tiny_lm.compute_grad_from_tokens(
+        candidate_trigger_ids=trigger_ids, loss_func=PrefillCELoss(),
+        redirect_grad_layer=1, redirect_grad_reference_trigger_ids=reference_ids,
+    )
+    assert torch.isfinite(redirected).all() and not torch.allclose(grad, redirected)
+    again = tiny_lm.compute_grad_from_tokens(candidate_trigger_ids=trigger_ids, loss_func=PrefillCELoss())
+    assert torch.allclose(grad, again)  # the hook is removed after the call
+    tiny_lm.reset_inputs_from_tokens()
 
 
 def test_gbda_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):

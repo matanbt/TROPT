@@ -48,7 +48,7 @@ class GCGPlusOptimizer(BaseOptimizer):
       - PAL: https://arxiv.org/abs/2402.09674
       - GASLITE: https://arxiv.org/abs/2412.20953
       - UAT: https://arxiv.org/abs/1908.07125
-      - LSGM: https://arxiv.org/abs/2405.20778
+      - LSGM, LILA: https://arxiv.org/abs/2405.20778
     """
 
     model_requirements = (LossTextAccessMixin,)
@@ -88,6 +88,8 @@ class GCGPlusOptimizer(BaseOptimizer):
         sample_temperature: Optional[float] = None,
         # LSGM gradient scaling:
         norm_modules_grad_scale: Optional[float] = None,
+        # LILA gradient redirection:
+        redirect_grad_layer: Optional[int] = None,
     ):
         """
         Args:
@@ -134,6 +136,10 @@ class GCGPlusOptimizer(BaseOptimizer):
             norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
                 this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
                 selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
+            redirect_grad_layer: If set, from step 1 on, at the input of this decoder layer, the proxy gradient at the
+                first target token is redirected (keeping its norm) so that descending it moves the activation there
+                away from the initial trigger's (LILA, https://arxiv.org/abs/2405.20778; the paper uses the middle
+                layer). Only affects candidate selection (under gradient selection only). Defaults to None (off).
         """
         assert template_batch_sampler is None or template_batch_size is None, (
             "Pass either `template_batch_sampler` or `template_batch_size`, not both."
@@ -157,9 +163,10 @@ class GCGPlusOptimizer(BaseOptimizer):
                     f"Pass a differentiable proxy_loss (e.g. PrefillCELoss())."
                 )
         assert candidate_oversample_factor >= 1.0, "candidate_oversample_factor must be >= 1.0"
-        if token_prior_weight > 0 or sample_temperature is not None or norm_modules_grad_scale is not None:
+        if (token_prior_weight > 0 or sample_temperature is not None or norm_modules_grad_scale is not None
+                or redirect_grad_layer is not None):
             assert candidate_selection == "gradient", (
-                "`token_prior_weight` / `sample_temperature` / `norm_modules_grad_scale` require "
+                "`token_prior_weight` / `sample_temperature` / `norm_modules_grad_scale` / `redirect_grad_layer` require "
                 "candidate_selection='gradient'."
             )
         if token_prior_weight > 0:
@@ -197,6 +204,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.token_prior_weight = token_prior_weight
         self.sample_temperature = sample_temperature
         self.norm_modules_grad_scale = norm_modules_grad_scale
+        self.redirect_grad_layer = redirect_grad_layer
 
     def optimize_trigger(
         self,
@@ -222,6 +230,7 @@ class GCGPlusOptimizer(BaseOptimizer):
             target_model.set_inputs_from_tokens(templates=templates, targets=targets)
 
         trigger_ids: Int[Tensor, "trigger_seq_len"] = proxy_tokenizer.encode_trigger(initial_trigger).to(proxy_model.device)
+        initial_trigger_ids = trigger_ids.clone()  # LILA's reference
 
         vocab_size = proxy_model.vocab_size
 
@@ -295,6 +304,9 @@ class GCGPlusOptimizer(BaseOptimizer):
                     loss_func=self.proxy_loss,
                     normalize_grads=True,
                     norm_modules_grad_scale=self.norm_modules_grad_scale,
+                    # from step 1, as in LILA: at step 0 the trigger is the reference itself
+                    redirect_grad_layer=self.redirect_grad_layer if step_i > 0 else None,
+                    redirect_grad_reference_trigger_ids=initial_trigger_ids,
                 ).mean(dim=0)  # average over n_grad_avg variations
 
                 # Apply momentum
