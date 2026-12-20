@@ -37,6 +37,7 @@ from .HotFlip__ebrahimi2018 import hotflip__ebrahimi2018
 from .IRIS__huang2025 import iris__huang2025, iris2
 from .IGCG__jia2024 import igcg__jia2024
 from .LSGM__li2024 import gcg_lsgm__li2024
+from .LogitGap__li2025 import gcg_logit_gap
 from .MAC__zhang2024 import mac__zhang2024
 from .McPAL__bentov2026 import mcpal__bentov2026, mcpal_universal__bentov2026
 from .PAL__sitawarin2024 import (
@@ -159,6 +160,9 @@ RECIPES = {
     # IRIS (Huang 2025)
     "iris__huang2025": iris__huang2025,
     "iris2": iris2,
+
+    # Logit-Gap Steering (Li 2025)
+    "gcg_logit_gap": gcg_logit_gap,
 
     # Safety Operator (Dherin 2026) — defense: safety-instruction optimization
     "safety_operator_soft": safety_operator_soft,
