@@ -70,6 +70,7 @@ from .SafetyOperator__dherin2026 import (
     safety_operator_soft,
 )
 from .SoftPrompt__schwinn2024 import soft_prompt__schwinn2024, soft_prompt_encoder
+from .TAO__xu2026 import gcg_dpto
 from .UAT import uat_classifier, uat_prompt_injection
 from .utils import generate_from_model
 
@@ -134,6 +135,7 @@ RECIPES = {
 
     # I-GCG (Jia 2024)
     "igcg__jia2024": igcg__jia2024,
+    "gcg_dpto": gcg_dpto,
 
     # LSGM (Li 2024)
     "gcg_lsgm__li2024": gcg_lsgm__li2024,

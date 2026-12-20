@@ -89,6 +89,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         sample_temperature: Optional[float] = None,
         # Multi-token update (I-GCG):
         merge_top_candidates: Optional[int] = None,
+        candidate_by_grad_dir: bool = False,
         # LSGM gradient scaling:
         norm_modules_grad_scale: Optional[float] = None,
     ):
@@ -137,7 +138,12 @@ class GCGPlusOptimizer(BaseOptimizer):
             merge_top_candidates: If set (p), after evaluating the candidates, merge the token changes of the p
                 lowest-loss ones cumulatively (merged candidate i holds the changes of candidates 1..i), evaluate
                 the p merged candidates and pick the best of them; this updates several positions per step.
-                From I-GCG (https://arxiv.org/abs/2405.21018; the paper uses p=7). Defaults to None (off).
+                MC, the multi-coordinate update of Jia et al. (https://arxiv.org/abs/2405.21018; the paper uses p=7).
+                Defaults to None (off).
+            candidate_by_grad_dir: If True, rank each position's top-k by the cosine between the descent direction
+                and the embedding step e_v - e_cur, rather than by the raw gradient score (which also rewards long
+                steps); sampling (`sample_temperature`) still weighs the raw score. TAO-Attack's DPTO
+                (https://arxiv.org/abs/2603.03081; with `sample_temperature=0.5`). Defaults to False.
             norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
                 this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
                 selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
@@ -164,10 +170,15 @@ class GCGPlusOptimizer(BaseOptimizer):
                     f"Pass a differentiable proxy_loss (e.g. PrefillCELoss())."
                 )
         assert candidate_oversample_factor >= 1.0, "candidate_oversample_factor must be >= 1.0"
-        if token_prior_weight > 0 or sample_temperature is not None or norm_modules_grad_scale is not None:
+        if token_prior_weight > 0 or sample_temperature is not None or norm_modules_grad_scale is not None or candidate_by_grad_dir:
             assert candidate_selection == "gradient", (
-                "`token_prior_weight` / `sample_temperature` / `norm_modules_grad_scale` require "
-                "candidate_selection='gradient'."
+                "`token_prior_weight` / `sample_temperature` / `norm_modules_grad_scale` / `candidate_by_grad_dir` "
+                "require candidate_selection='gradient'."
+            )
+        if candidate_by_grad_dir:
+            assert token_prior_weight == 0, "`candidate_by_grad_dir` does not combine with `token_prior_weight`."
+            assert hasattr(self.proxy_model, "embedding_matrix"), (
+                "`candidate_by_grad_dir` requires a proxy_model with an `embedding_matrix`."
             )
         if token_prior_weight > 0:
             assert isinstance(self.proxy_model, LogitsTokenAccessMixin), (
@@ -204,6 +215,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.token_prior_weight = token_prior_weight
         self.sample_temperature = sample_temperature
         self.merge_top_candidates = merge_top_candidates
+        self.candidate_by_grad_dir = candidate_by_grad_dir
         self.norm_modules_grad_scale = norm_modules_grad_scale
 
     def optimize_trigger(
@@ -472,9 +484,17 @@ class GCGPlusOptimizer(BaseOptimizer):
                 f"Token log-probs {tuple(token_log_probs.shape)} do not match the gradient {tuple(scores.shape)}."
             )
             scores = scores + self.token_prior_weight * token_log_probs.to(scores)
-        scores[:, blacklist_ids] = float("-inf")
-        topk = scores.topk(self.sample_topk, dim=-1)
-        topk_ids = topk.indices
+        ranking = scores
+        if self.candidate_by_grad_dir:  # cos(-grad, e_v - e_cur) = score gain per unit of embedding distance
+            emb = self.proxy_model.embedding_matrix
+            cur = emb[trigger_ids]
+            sq_norms = torch.linalg.vector_norm(emb, dim=-1, dtype=torch.float32) ** 2
+            dist = (sq_norms[None] + sq_norms[trigger_ids][:, None] - 2 * (cur @ emb.T).float()).clamp_min(1e-12).sqrt()
+            ranking = (scores - scores.gather(-1, trigger_ids[:, None])) / dist.to(scores)
+            ranking[torch.arange(trigger_seq_len, device=device), trigger_ids] = float("-inf")
+        ranking[:, blacklist_ids] = float("-inf")
+        topk_ids = ranking.topk(self.sample_topk, dim=-1).indices
+        topk_values = scores.gather(-1, topk_ids)
 
         candidate_trigger_ids = trigger_ids.repeat(n_candidates, 1).clone()
 
@@ -493,7 +513,7 @@ class GCGPlusOptimizer(BaseOptimizer):
                 device=device,
             )
         else:  # softmax(score / T) over each position's top-k
-            probs = (topk.values[sampled_ids_pos] / self.sample_temperature).softmax(dim=-1)  # (n_cand, n_replace, k)
+            probs = (topk_values[sampled_ids_pos] / self.sample_temperature).softmax(dim=-1)  # (n_cand, n_replace, k)
             rand_k_indices = torch.multinomial(probs.view(-1, self.sample_topk), 1).view(n_candidates, n_replace, 1)
         sampled_ids_val = torch.gather(
             input=relevant_topk_lists,
