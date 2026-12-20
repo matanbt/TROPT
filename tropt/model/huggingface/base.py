@@ -620,6 +620,8 @@ class HuggingFaceBackendModel:
         keep_message_dim: bool = False,
         return_loss: bool = False,
         norm_modules_grad_scale: Optional[float] = None,
+        redirect_grad_layer: Optional[int] = None,
+        redirect_grad_reference_trigger_ids: Optional[Int[Tensor, "trigger_seq_len"]] = None,
     ) -> Float[torch.Tensor, "n_candidates trigger_seq_len vocab_size"] | Tuple[Tensor, Tensor]:
         """Compute gradients of loss w.r.t. one-hot token representations for gradient-based optimization.
 
@@ -664,6 +666,13 @@ class HuggingFaceBackendModel:
 
             norm_modules_grad_scale: If set, scales the gradient flowing back through each residual branch by this
                 factor, once per branch (LSGM; Li et al., 2024). See `lsgm_norm_modules`.
+
+            redirect_grad_layer: If set, at the input of this decoder layer, the gradient at the first target token
+                is replaced by `||grad|| * normalize(h_ref - h)`, where h is the candidate's activation there and h_ref
+                the reference trigger's (LILA; Li et al., 2024); descending it moves h away from h_ref. Requires a loss with target prefill.
+
+            redirect_grad_reference_trigger_ids: The reference trigger for `redirect_grad_layer` (LILA uses the
+                initial trigger). Its activations are recomputed per call, one forward per template.
 
         Returns:
             Gradients w.r.t. one-hot token matrix.
@@ -716,6 +725,8 @@ class HuggingFaceBackendModel:
             n_candidates, trigger_seq_len = candidate_trigger_ids.shape
         else: # candidate_trigger_probs is not None:
             n_candidates, trigger_seq_len = candidate_trigger_probs.shape[:2]
+
+        redirect_state: Dict[str, Any] = {}  # the current template's LILA position and reference
 
         @find_executable_batch_size(starting_batch_size=self._backward_pass_batch_size)
         def _compute_grad__batched(
@@ -807,6 +818,11 @@ class HuggingFaceBackendModel:
                         # loss-conditional flags:
                         do_append_embeds=loss_func.require_target_prefill,
                     )
+                    if redirect_grad_layer is not None:
+                        assert model_input.input_slices is not None
+                        redirect_state.update(
+                            pos=model_input.input_slices[SliceKey.APPENDED].start, ref=redirect_refs[template_idx]
+                        )
                     model_output = self.invoke_from_tokens(
                         **model_input.to_dict(),
 
@@ -838,14 +854,51 @@ class HuggingFaceBackendModel:
                 torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
             )
 
-        # Optionally scale the gradient through each residual branch (LSGM), for this call only
+        # Optionally redirect the gradient at the first target token of one layer's input (LILA), for this call only
         handles = []
+        if redirect_grad_layer is not None:
+            assert redirect_grad_reference_trigger_ids is not None and loss_func.require_target_prefill, (
+                "`redirect_grad_layer` needs `redirect_grad_reference_trigger_ids` and a loss with target prefill."
+            )
+            # the reference activation (layer input at the first target token), per template
+            redirect_refs = []
+            with torch.no_grad():
+                for template_idx in range(n_templates):
+                    ref_input = input_manager.get_triggered_inputs(
+                        chosen_template_idx=template_idx,
+                        trigger_ids=redirect_grad_reference_trigger_ids.unsqueeze(0).to(device),
+                        do_append_embeds=True,
+                    )
+                    ref_hidden = self.invoke_from_tokens(**ref_input.to_dict(), require_hidden_states=True).full_hidden_states
+                    assert ref_hidden is not None and ref_input.input_slices is not None
+                    redirect_refs.append(ref_hidden[0, redirect_grad_layer, ref_input.input_slices[SliceKey.APPENDED].start])
+
+            def _redirect_grad(_module, args, kwargs):
+                hidden = args[0] if args else kwargs["hidden_states"]
+                if not hidden.requires_grad or "pos" not in redirect_state:
+                    return
+                pos = redirect_state["pos"]
+                direction = torch.nn.functional.normalize(
+                    (redirect_state["ref"] - hidden[:, pos].detach()).float(), dim=-1
+                )
+
+                def _replace(grad):
+                    grad = grad.clone()
+                    grad[:, pos] = (grad[:, pos].float().norm(dim=-1, keepdim=True) * direction).to(grad.dtype)
+                    return grad
+
+                hidden.register_hook(_replace)
+
+            layer = self._model.get_decoder().layers[redirect_grad_layer]
+            handles.append(layer.register_forward_pre_hook(_redirect_grad, with_kwargs=True))
+
+        # Optionally scale the gradient through each residual branch (LSGM), for this call only
         if norm_modules_grad_scale is not None:
             def _scale_grad(_module, grad_input, _grad_output):
                 if grad_input[0] is not None:
                     return (grad_input[0] * norm_modules_grad_scale, *grad_input[1:])
 
-            handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
+            handles += [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
 
         # Per-template grads/losses of the candidates
         try:
