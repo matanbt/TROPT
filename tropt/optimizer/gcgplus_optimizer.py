@@ -294,9 +294,7 @@ class GCGPlusOptimizer(BaseOptimizer):
                     candidate_trigger_ids=grad_triggers,
                     loss_func=self.proxy_loss,
                     normalize_grads=True,
-                    # passed only when set: not every gradient backend takes it
-                    **({} if self.norm_modules_grad_scale is None
-                       else {"norm_modules_grad_scale": self.norm_modules_grad_scale}),
+                    norm_modules_grad_scale=self.norm_modules_grad_scale,
                 ).mean(dim=0)  # average over n_grad_avg variations
 
                 # Apply momentum
