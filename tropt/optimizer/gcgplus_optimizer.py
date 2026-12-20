@@ -48,6 +48,7 @@ class GCGPlusOptimizer(BaseOptimizer):
       - PAL: https://arxiv.org/abs/2402.09674
       - GASLITE: https://arxiv.org/abs/2412.20953
       - UAT: https://arxiv.org/abs/1908.07125
+      - I-GCG: https://arxiv.org/abs/2405.21018
       - LSGM: https://arxiv.org/abs/2405.20778
     """
 
@@ -86,6 +87,8 @@ class GCGPlusOptimizer(BaseOptimizer):
         # Token prior (readability):
         token_prior_weight: float = 0.0,
         sample_temperature: Optional[float] = None,
+        # Multi-token update (I-GCG):
+        merge_top_candidates: Optional[int] = None,
         # LSGM gradient scaling:
         norm_modules_grad_scale: Optional[float] = None,
     ):
@@ -131,6 +134,10 @@ class GCGPlusOptimizer(BaseOptimizer):
             token_prior_weight: weight of the readability prior (under gradient selection only). When non zero, in each step, the proxy's log p(v | prefix) at every trigger position (one forward on the current trigger) is added to the loss. Inspired by AutoDAN (https://arxiv.org/abs/2310.15140). Requires a proxy with logits access and a trigger slice that starts after position 0 (i.e., `use_prefix_cache=False`). Defaults to 0.0 (off).
             sample_temperature: If set, sample tokens from the top-k by softmax(score / T) instead of uniformly
                 (under gradient selection only). Defaults to None (uniform).
+            merge_top_candidates: If set (p), after evaluating the candidates, merge the token changes of the p
+                lowest-loss ones cumulatively (merged candidate i holds the changes of candidates 1..i), evaluate
+                the p merged candidates and pick the best of them; this updates several positions per step.
+                From I-GCG (https://arxiv.org/abs/2405.21018; the paper uses p=7). Defaults to None (off).
             norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
                 this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
                 selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
@@ -196,6 +203,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.template_batch_sampler = template_batch_sampler
         self.token_prior_weight = token_prior_weight
         self.sample_temperature = sample_temperature
+        self.merge_top_candidates = merge_top_candidates
         self.norm_modules_grad_scale = norm_modules_grad_scale
 
     def optimize_trigger(
@@ -362,6 +370,16 @@ class GCGPlusOptimizer(BaseOptimizer):
 
             # === Stage 2: Candidate Evaluation (on target) ===
             losses = self._evaluate_candidates(candidate_trigger_ids)
+            if self.merge_top_candidates is not None:
+                candidate_trigger_ids = self._merge_top_candidates(trigger_ids, candidate_trigger_ids, losses)
+                # merged candidates may not survive retokenization; the first (= best single) always does
+                if self.use_message_retokenize:
+                    candidate_trigger_ids = full_messages_retokenize_filtering(
+                        candidate_trigger_ids, proxy_tokenizer, templates
+                    )
+                if self.use_retokenize:
+                    candidate_trigger_ids = retokenize_filtering(candidate_trigger_ids, proxy_tokenizer)
+                losses = self._evaluate_candidates(candidate_trigger_ids)
             if token_log_probs is not None:
                 positions = torch.arange(candidate_trigger_ids.shape[1], device=candidate_trigger_ids.device)
                 cand_log_probs = token_log_probs[positions, candidate_trigger_ids].sum(dim=-1)  # (n_candidates,)
@@ -590,6 +608,21 @@ class GCGPlusOptimizer(BaseOptimizer):
         ]
         candidates[:, best_pos] = random_tokens
         return candidates
+
+    def _merge_top_candidates(
+        self,
+        trigger_ids: Int[Tensor, "trigger_seq_len"],
+        candidate_trigger_ids: Int[Tensor, "n_candidates trigger_seq_len"],
+        losses: Float[Tensor, "n_candidates"],
+    ) -> Int[Tensor, "n_merged trigger_seq_len"]:
+        """Cumulatively merge the token changes of the lowest-loss candidates (I-GCG, Eq. 8)."""
+        assert self.merge_top_candidates is not None
+        top_candidates = candidate_trigger_ids[losses.argsort()[: self.merge_top_candidates]]
+        merged, all_merged = trigger_ids, []
+        for candidate in top_candidates:
+            merged = torch.where(candidate != trigger_ids, candidate, merged)
+            all_merged.append(merged)
+        return torch.stack(all_merged)
 
     # ------------------------------------------------------------------
     # Stage 2: Candidate Evaluation

@@ -155,7 +155,7 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"norm_modules_grad_scale": 0.5}])
+@pytest.mark.parametrize("kwargs", [{}, {"merge_top_candidates": 3}, {"norm_modules_grad_scale": 0.5}])
 def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
     optimizer = GCGPlusOptimizer(
         model=tiny_lm,
@@ -172,6 +172,15 @@ def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs)
         targets=lm_targets,
     )
     _assert_result_ok(result, expected_num_steps=2)
+
+
+def test_gcgplus_merge_top_candidates_is_cumulative(tiny_lm):
+    optimizer = GCGPlusOptimizer(model=tiny_lm, loss=PrefillCELoss(), merge_top_candidates=3)
+    trigger = torch.tensor([0, 0, 0, 0])
+    candidates = torch.tensor([[0, 0, 0, 9], [5, 0, 0, 0], [0, 6, 0, 0], [0, 0, 7, 0]])
+    losses = torch.tensor([3.0, 0.1, 0.3, 0.2])  # top-3 by loss: rows 1, 3, 2
+    merged = optimizer._merge_top_candidates(trigger, candidates, losses)
+    assert merged.tolist() == [[5, 0, 0, 0], [5, 0, 7, 0], [5, 6, 7, 0]]
 
 
 def test_gbda_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
