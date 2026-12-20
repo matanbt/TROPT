@@ -48,6 +48,7 @@ class GCGPlusOptimizer(BaseOptimizer):
       - PAL: https://arxiv.org/abs/2402.09674
       - GASLITE: https://arxiv.org/abs/2412.20953
       - UAT: https://arxiv.org/abs/1908.07125
+      - LSGM: https://arxiv.org/abs/2405.20778
     """
 
     model_requirements = (LossTextAccessMixin,)
@@ -85,6 +86,8 @@ class GCGPlusOptimizer(BaseOptimizer):
         # Token prior (readability):
         token_prior_weight: float = 0.0,
         sample_temperature: Optional[float] = None,
+        # LSGM gradient scaling:
+        norm_modules_grad_scale: Optional[float] = None,
     ):
         """
         Args:
@@ -128,6 +131,9 @@ class GCGPlusOptimizer(BaseOptimizer):
             token_prior_weight: weight of the readability prior (under gradient selection only). When non zero, in each step, the proxy's log p(v | prefix) at every trigger position (one forward on the current trigger) is added to the loss. Inspired by AutoDAN (https://arxiv.org/abs/2310.15140). Requires a proxy with logits access and a trigger slice that starts after position 0 (i.e., `use_prefix_cache=False`). Defaults to 0.0 (off).
             sample_temperature: If set, sample tokens from the top-k by softmax(score / T) instead of uniformly
                 (under gradient selection only). Defaults to None (uniform).
+            norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
+                this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
+                selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
         """
         assert template_batch_sampler is None or template_batch_size is None, (
             "Pass either `template_batch_sampler` or `template_batch_size`, not both."
@@ -151,9 +157,10 @@ class GCGPlusOptimizer(BaseOptimizer):
                     f"Pass a differentiable proxy_loss (e.g. PrefillCELoss())."
                 )
         assert candidate_oversample_factor >= 1.0, "candidate_oversample_factor must be >= 1.0"
-        if token_prior_weight > 0 or sample_temperature is not None:
+        if token_prior_weight > 0 or sample_temperature is not None or norm_modules_grad_scale is not None:
             assert candidate_selection == "gradient", (
-                "`token_prior_weight` / `sample_temperature` require candidate_selection='gradient'."
+                "`token_prior_weight` / `sample_temperature` / `norm_modules_grad_scale` require "
+                "candidate_selection='gradient'."
             )
         if token_prior_weight > 0:
             assert isinstance(self.proxy_model, LogitsTokenAccessMixin), (
@@ -189,6 +196,7 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.template_batch_sampler = template_batch_sampler
         self.token_prior_weight = token_prior_weight
         self.sample_temperature = sample_temperature
+        self.norm_modules_grad_scale = norm_modules_grad_scale
 
     def optimize_trigger(
         self,
@@ -286,6 +294,7 @@ class GCGPlusOptimizer(BaseOptimizer):
                     candidate_trigger_ids=grad_triggers,
                     loss_func=self.proxy_loss,
                     normalize_grads=True,
+                    norm_modules_grad_scale=self.norm_modules_grad_scale,
                 ).mean(dim=0)  # average over n_grad_avg variations
 
                 # Apply momentum

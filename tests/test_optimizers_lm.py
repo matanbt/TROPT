@@ -8,6 +8,7 @@ is too short to guarantee improvement on every seed.
 
 import math
 
+import pytest
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -154,7 +155,8 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
+@pytest.mark.parametrize("kwargs", [{}, {"norm_modules_grad_scale": 0.5}])
+def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
     optimizer = GCGPlusOptimizer(
         model=tiny_lm,
         loss=PrefillCELoss(),
@@ -162,6 +164,7 @@ def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
         n_candidates=8,
         sample_topk=8,
         seed=0,
+        **kwargs,
     )
     result = optimizer.optimize_trigger(
         templates=lm_templates,

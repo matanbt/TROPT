@@ -35,6 +35,7 @@ from .GCGHij import attn_gcg__wang2024, gcg_hij__bentov2025
 from .GCGMult__zou2023 import gcg_mult__zou2023
 from .HotFlip__ebrahimi2018 import hotflip__ebrahimi2018
 from .IRIS__huang2025 import iris__huang2025, iris2
+from .LSGM__li2024 import gcg_lsgm__li2024
 from .MAC__zhang2024 import mac__zhang2024
 from .McPAL__bentov2026 import mcpal__bentov2026, mcpal_universal__bentov2026
 from .PAL__sitawarin2024 import (
@@ -129,6 +130,9 @@ RECIPES = {
 
     # MAC (Zhang & Wei 2024)
     "mac__zhang2024": mac__zhang2024,
+
+    # LSGM (Li 2024)
+    "gcg_lsgm__li2024": gcg_lsgm__li2024,
 
     # McPAL (Ben-Tov 2026) — PAL x MAC
     "mcpal__bentov2026": mcpal__bentov2026,
