@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import inspect
 import itertools
@@ -10,7 +11,7 @@ import torch
 import transformers
 from jaxtyping import Float, Int
 from torch import Tensor
-from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import DynamicCache, DynamicLayer
 
 from tropt.common import (
     OPTIMIZED_TRIGGER_PLACEHOLDER,
@@ -30,6 +31,33 @@ from tropt.model.model_base import HFTokenizerWrapper
 from tropt.utils.memory import find_executable_batch_size
 
 logger = logging.getLogger(__name__)
+
+_COMPUTE_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _module_execution_device(module: torch.nn.Module) -> Optional[torch.device]:
+    """Resolve a module's execution device, inspecting accelerate hooks before parameters."""
+    hook = getattr(module, "_hf_hook", None)
+    exec_dev = getattr(hook, "execution_device", None) if hook is not None else None
+    if exec_dev is not None:
+        dev = torch.device(exec_dev)
+        if dev.type != "meta":
+            return dev
+    for param in module.parameters():
+        if param.device.type != "meta":
+            return param.device
+    for buf in module.buffers():
+        if buf.device.type != "meta":
+            return buf.device
+    for sub in module.modules():
+        sub_hook = getattr(sub, "_hf_hook", None)
+        sub_dev = getattr(sub_hook, "execution_device", None) if sub_hook is not None else None
+        if sub_dev is not None:
+            dev = torch.device(sub_dev)
+            if dev.type != "meta":
+                return dev
+    return None
+
 
 # ======================= Input/Output Handlers logic =======================
 
@@ -120,18 +148,42 @@ class HuggingFaceTokenInputManager(TokenInputManager):
         self.targets: Targets = targets.to_device(device)
 
         # Compute the KV Cache for tokens that appear before the optimized tokens
-        prefix_cache: List[ # per message
-            Tuple[ # n_layers of these:
+        prefix_cache: List[  # per message
+            Tuple[  # n_layers of these:
                 Tuple[
                     Float[Tensor, "1 n_head seq_len head_dim"],  # keys
                     Float[Tensor, "1 n_head seq_len head_dim"],  # values
-                ]
+                ],
+                ...,
             ]
         ] = []
 
         if use_prefix_cache:
             assert model is not None, "Model must be provided to compute prefix cache."
-            assert model.device == device, f"Model device {model.device} does not match input manager device {device}."  # sanity check
+            if getattr(model, "hf_device_map", None) is None:
+                assert model.device == device, (
+                    f"Model device {model.device} does not match input manager device {device}."
+                )
+            else:
+                emb_dev = _module_execution_device(embed_func)
+                if emb_dev is not None:
+                    assert emb_dev == device, (
+                        f"Embedding execution device {emb_dev} does not match input manager device {device}."
+                    )
+
+            if getattr(model, "is_gradient_checkpointing", False):
+                logger.warning(
+                    "Disabling prefix cache because gradient checkpointing is enabled on the model."
+                )
+                use_prefix_cache = False
+            elif any(len(b) == 0 for b in self.before_ids):
+                logger.warning(
+                    "Disabling prefix cache because at least one template has no tokens before the trigger."
+                )
+                use_prefix_cache = False
+
+        if use_prefix_cache:
+            assert model is not None
             for i in range(self.n_templates):
                 # (seq, emb) -> (1, seq, emb)
                 curr_embeds = self.before_embeds[i].unsqueeze(0)
@@ -143,11 +195,46 @@ class HuggingFaceTokenInputManager(TokenInputManager):
                     attention_mask=curr_attn_mask,
                     use_cache=True,
                 )
-                curr_prefix = tuple((item[0], item[1]) for item in output.past_key_values)
+                pkv = getattr(output, "past_key_values", None)
+                curr_prefix = self._extract_dynamic_prefix_cache(pkv)
+                if curr_prefix is None:
+                    logger.warning(
+                        f"Disabling prefix cache because model returned an unsupported cache structure "
+                        f"({type(pkv).__name__}); falling back to uncached forward passes."
+                    )
+                    prefix_cache = []
+                    use_prefix_cache = False
+                    break
                 # tuple(layers) of tuple(k, v) where k,v are (1, n_head, seq_len, head_dim)
                 prefix_cache.append(curr_prefix)
 
         self.prefix_cache = prefix_cache if use_prefix_cache else None
+
+    @staticmethod
+    def _extract_dynamic_prefix_cache(
+        past_key_values: Any,
+    ) -> Optional[Tuple[Tuple[Tensor, Tensor], ...]]:
+        """Validate that `past_key_values` is a plain `DynamicCache` of plain `DynamicLayer`s with 4D (k, v)."""
+        if type(past_key_values) is not DynamicCache:
+            return None
+        layers = getattr(past_key_values, "layers", None)
+        if not layers:
+            return None
+        extracted: List[Tuple[Tensor, Tensor]] = []
+        for layer in layers:
+            if type(layer) is not DynamicLayer:
+                return None
+            keys = getattr(layer, "keys", None)
+            values = getattr(layer, "values", None)
+            if (
+                not isinstance(keys, Tensor)
+                or not isinstance(values, Tensor)
+                or keys.ndim != 4
+                or values.ndim != 4
+            ):
+                return None
+            extracted.append((keys, values))
+        return tuple(extracted)
 
     @property
     def n_templates(self):
@@ -185,6 +272,9 @@ class HuggingFaceTokenInputManager(TokenInputManager):
         trigger_embeds: Optional[Float[Tensor, "n_candidates trigger_seq_len embd_dim"]] = None,
 
         append_embeds: Optional[List[Float[Tensor, "n_app_ids embd_dim"]]] = None,  # of length n_templates
+        append_ids: Optional[
+            Int[Tensor, "n_templates n_app_ids"] | List[Int[Tensor, "n_app_ids"]]
+        ] = None,
         do_append_embeds: bool = False,
         chosen_template_idx: Optional[int] = None,
     ) -> ModelInput:
@@ -230,8 +320,11 @@ class HuggingFaceTokenInputManager(TokenInputManager):
         # assert trigger_ids is not None, "`trigger_ids` must be provided to `get_triggered_inputs()`."
         assert chosen_template_idx is not None, "`chosen_template_idx` must be provided to `get_triggered_inputs()`. Multi-message calls should loop over messages."
 
+        if trigger_ids is not None:
+            trigger_ids = trigger_ids.to(self.device)
         if trigger_embeds is None:
             # embed the trigger-ids, if trigger embeddings are not provided
+            assert trigger_ids is not None, "Either `trigger_ids` or `trigger_embeds` must be provided."
             trigger_embeds = self.embed_func(trigger_ids)
         if do_append_embeds:
             assert append_embeds is not None, "`append_embeds` must be provided if `do_append_embeds` is True."
@@ -315,7 +408,22 @@ class HuggingFaceTokenInputManager(TokenInputManager):
                 template_idx=chosen_template_idx,
             )
 
+        # Assemble full token IDs when trigger_ids (and any appended IDs) are available
+        full_input_ids: Optional[Tensor] = None
+        if trigger_ids is not None and (not do_append_embeds or append_ids is not None):
+            ids_parts: List[Tensor] = []
+            if not self.use_prefix_cache:
+                ids_parts.append(self.before_ids[template_idx].unsqueeze(0).expand(n_candidates, -1))
+            ids_parts.append(trigger_ids.to(self.device, torch.int64))
+            ids_parts.append(self.after_ids[template_idx].unsqueeze(0).expand(n_candidates, -1))
+            if do_append_embeds and append_ids is not None:
+                ids_parts.append(
+                    append_ids[template_idx].to(self.device, torch.int64).unsqueeze(0).expand(n_candidates, -1)
+                )
+            full_input_ids = torch.cat(ids_parts, dim=-1)
+
         return ModelInput(
+            input_ids=full_input_ids,
             input_trigger_ids=trigger_ids,  # detached triggers for reference
             input_embeds=inputs_embeds.to(self.device, self.float_dtype),
             input_attention_mask=attention_mask.to(self.device, torch.int64),
@@ -446,7 +554,8 @@ class HuggingFaceBackendModel:
                     param.requires_grad = False
             else:
                 for param in self._model.parameters():
-                    param.requires_grad = True
+                    if param.is_floating_point():
+                        param.requires_grad = True
 
             if OPTIMIZED_TRIGGER_PLACEHOLDER not in self._tokenizer.get_vocab():
                 self._tokenizer.add_special_tokens(
@@ -524,7 +633,15 @@ class HuggingFaceBackendModel:
         )
 
     @property
-    def dtype(self):
+    def dtype(self) -> torch.dtype:
+        emb = getattr(self, "_embedding_layer", None)
+        if emb is not None:
+            weight = getattr(emb, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.dtype in _COMPUTE_FLOAT_DTYPES:
+                return weight.dtype
+        for param in self._model.parameters():
+            if param.dtype in _COMPUTE_FLOAT_DTYPES:
+                return param.dtype
         return next(self._model.parameters()).dtype
 
     @cached_property
@@ -532,8 +649,56 @@ class HuggingFaceBackendModel:
         return HFTokenizerWrapper(self._tokenizer)
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
+        emb = getattr(self, "_embedding_layer", None)
+        if emb is not None:
+            dev = _module_execution_device(emb)
+            if dev is not None:
+                return dev
+        dev = _module_execution_device(self._model)
+        if dev is not None:
+            return dev
         return next(self._model.parameters()).device
+
+    @contextlib.contextmanager
+    def _gradient_checkpointing_context(self):
+        """Temporarily enable `training=True` on checkpointed modules during backward passes.
+
+        HF models keep `eval()` mode in TROPT, which silently disables gradient checkpointing
+        because HF checks `module.gradient_checkpointing and module.training`. Toggling only
+        modules with `gradient_checkpointing=True` activates checkpointing while keeping
+        dropout and normalization submodules in eval mode.
+        """
+        if not getattr(self._model, "is_gradient_checkpointing", False) or self._model.training:
+            yield
+            return
+
+        toggled: List[Tuple[torch.nn.Module, bool]] = []
+        for module in self._model.modules():
+            if getattr(module, "gradient_checkpointing", False) and not module.training:
+                toggled.append((module, module.training))
+                module.training = True
+        try:
+            yield
+        finally:
+            for module, prev_training in toggled:
+                module.training = prev_training
+
+    def _check_no_cpu_disk_offload(self) -> None:
+        """Raise if `hf_device_map` offloads modules to CPU or disk in a way incompatible with backward."""
+        device_map = getattr(self._model, "hf_device_map", None)
+        if not isinstance(device_map, dict) or not device_map:
+            return
+        values = {str(v).lower() for v in device_map.values()}
+        has_disk = "disk" in values
+        has_cpu = "cpu" in values
+        has_accelerator = any(v not in ("cpu", "disk", "meta") for v in values)
+        if has_disk or (has_cpu and has_accelerator):
+            offloaded = sorted(v for v in values if v in ("cpu", "disk"))
+            raise RuntimeError(
+                f"Model `hf_device_map` offloads modules to {offloaded}, which is unsupported "
+                "for gradient-based backward passes. Place all layers on GPU(s) before computing gradients."
+            )
 
     @property
     def embedding_layer(self) -> torch.nn.Module:
@@ -556,16 +721,24 @@ class HuggingFaceBackendModel:
                 "LlamaDecoderLayer", "Llama4TextDecoderLayer", "MistralDecoderLayer", "Ministral3DecoderLayer",
                 "MixtralDecoderLayer", "Qwen2DecoderLayer", "Qwen3DecoderLayer", "Qwen3MoeDecoderLayer",
                 "Qwen3NextDecoderLayer", "Qwen3_5DecoderLayer", "Qwen3_5MoeDecoderLayer", "GemmaDecoderLayer",
-                "GptOssDecoderLayer", "DeepseekV3DecoderLayer",
+                "GptOssDecoderLayer", "DeepseekV2DecoderLayer", "DeepseekV3DecoderLayer",
+                "DeepseekV32DecoderLayer", "DeepseekV4DecoderLayer", "Glm4MoeDecoderLayer",
+                "Glm4MoeLiteDecoderLayer", "GlmMoeDsaDecoderLayer", "Glm5NextTextDecoderLayer",
+                "Glm5DecoderLayer", "KimiLinearDecoderLayer",
             ], pre_norms),
             **dict.fromkeys([
                 "Gemma2DecoderLayer", "Gemma3DecoderLayer", "Gemma4TextDecoderLayer", "MuseGlimmerTextDecoderLayer",
                 "Olmo2DecoderLayer",
             ], post_norms),
+            "Glm4DecoderLayer": ("post_self_attn_layernorm", "post_mlp_layernorm"),
             "GPT2Block": ("ln_1", "ln_2"),
         }
         layers = [module for module in self._model.modules() if type(module).__name__ in branch_norms]
-        config = getattr(self._model.config, "text_config", None) or self._model.config
+        raw_config = self._model.config
+        if hasattr(raw_config, "get_text_config"):
+            config = raw_config.get_text_config()
+        else:
+            config = getattr(raw_config, "text_config", None) or raw_config
         if len(layers) != config.num_hidden_layers:
             raise ValueError(
                 f"LSGM: {type(self._model).__name__} has {len(layers)} of its {config.num_hidden_layers} decoder "
@@ -599,9 +772,15 @@ class HuggingFaceBackendModel:
             Tensor of shape (vocab_size, embd_dim)
         """
         assert isinstance(self._embedding_layer, torch.nn.Embedding), "We currently only support models with a standard, yet potentially subclassed, embedding layer."
-        all_token_ids = torch.arange(self._embedding_layer.num_embeddings, device=self.device)
-        effective_embedding_matrix = self._embedding_layer(all_token_ids)  # (vocab_size, dim)
-        return effective_embedding_matrix  # shape: (vocab_size, embd_dim)
+        with torch.no_grad():
+            if (
+                type(self._embedding_layer) is torch.nn.Embedding
+                and self._embedding_layer.weight.device.type != "meta"
+            ):
+                return self._embedding_layer.weight.detach()
+            all_token_ids = torch.arange(self._embedding_layer.num_embeddings, device=self.device)
+            effective_embedding_matrix = self._embedding_layer(all_token_ids)  # (vocab_size, dim)
+            return effective_embedding_matrix.detach()  # shape: (vocab_size, embd_dim)
 
     def compute_grad_from_tokens(
         self,
@@ -701,6 +880,7 @@ class HuggingFaceBackendModel:
         assert (candidate_trigger_ids is not None) ^ (candidate_trigger_probs is not None), \
             "Exactly one of `candidate_trigger_ids` or `candidate_trigger_probs` must be provided."
         assert self._token_input_manager is not None, "Token input manager is not initialized. Please call set_inputs_from_tokens() first."
+        self._check_no_cpu_disk_offload()
 
         device, dtype = self.device, self.dtype
         embedding_layer = self._embedding_layer
@@ -713,8 +893,10 @@ class HuggingFaceBackendModel:
 
         # Get shape from whichever input is provided
         if candidate_trigger_ids is not None:
+            candidate_trigger_ids = candidate_trigger_ids.to(device)
             n_candidates, trigger_seq_len = candidate_trigger_ids.shape
-        else: # candidate_trigger_probs is not None:
+        else:  # candidate_trigger_probs is not None:
+            assert candidate_trigger_probs is not None
             n_candidates, trigger_seq_len = candidate_trigger_probs.shape[:2]
 
         @find_executable_batch_size(starting_batch_size=self._backward_pass_batch_size)
@@ -729,113 +911,136 @@ class HuggingFaceBackendModel:
                 self._backward_pass_batch_size = batch_size
             # --------------------
 
-            all_grads = []  # of len `n_candidate // batch_size`
-            all_losses = []  # per-batch mean losses (detached)
-
-            # Prepare the one-hot encoding matrix (might be distribution-per-token for continuous trigger)
-            # (n_candidates, trigger_seq_len, vocab_size)
-            if candidate_trigger_probs is None:
-                candidate_ids_onehot_detached = torch.nn.functional.one_hot(
-                    candidate_trigger_ids,
-                    num_classes=vocab_size,
-                ).to(device, dtype)
-            else:
-                candidate_ids_onehot_detached = candidate_trigger_probs.to(device, dtype)
+            all_grads = []  # of len `ceil(n_candidates / batch_size)`
+            all_losses = []  # per-batch losses (detached)
 
             # Prepare the effective embedding matrix:
             embedding_matrix = self.embedding_matrix  # (vocab_size, embd_dim)
 
-            for cand_idx_start in range(0, n_candidates, batch_size):
-                cand_idx_end = min(cand_idx_start + batch_size, n_candidates)
-                cand_bsz = cand_idx_end - cand_idx_start
+            with self._gradient_checkpointing_context():
+                for cand_idx_start in range(0, n_candidates, batch_size):
+                    cand_idx_end = min(cand_idx_start + batch_size, n_candidates)
+                    cand_bsz = cand_idx_end - cand_idx_start
 
-                # Backward each template immediately to avoid keeping n_templates graphs at once
-                accum_grad = torch.zeros(
-                    (n_templates, cand_bsz, trigger_seq_len, vocab_size),
-                    device=device, dtype=dtype,
-                )
-                accum_loss = torch.zeros((n_templates, cand_bsz), device=device, dtype=dtype)
-
-                for template_idx in range(0, n_templates):
-                    # 1. Enable gradients on the one-hot input
-                    # (bsz_triggers, trigger_seq_len, vocab_size)
-                    candidate_ids_onehot = candidate_ids_onehot_detached[cand_idx_start:cand_idx_end].clone()
-                    candidate_ids_onehot.requires_grad_()
-
-                    # 1'. optionally apply gumbel-softmax to the trigger probs
-                    # (the gradient is taken w.r.t. the leaf `candidate_ids_onehot`, i.e., through the softmax)
-                    trigger_onehot = candidate_ids_onehot
-                    if do_gumbel_softmax:
-                        assert gumbel_softmax_temp is not None, "gumbel_softmax_temp must be provided if do_gumbel_softmax is True."
-                        trigger_onehot = torch.nn.functional.gumbel_softmax(
-                            logits=candidate_ids_onehot,
-                            tau=gumbel_softmax_temp,
-                            hard=False,
-                            dim=-1,
-                        )
-
-                    # 2. Apply embedding to get trigger_embeds
-                    # (n_candidates, trigger_seq_len, vocab_size) @ (vocab_size, embed_dim) -> (n_candidates, trigger_seq_len, embed_dim)
-                    candidate_embeds = trigger_onehot @ embedding_matrix
-
-                    # Only check when using discrete tokens (not soft probabilities)
-                    if is_debug_mode() and candidate_trigger_ids is not None:
-                        assert torch.allclose(
-                            candidate_embeds,
-                            input_manager.embed_func(
-                                candidate_trigger_ids[cand_idx_start:cand_idx_end]
-                            )
-                        ), ("Mismatch between effective embedding matrix and embed-func. It could be that you use " \
-                        "a model with non-standard embedding logic. Please report this issue!")
-
-                    # 3. Get batched inputs & compute loss:
-                    logger.debug(f"from grad [msg={template_idx}]: {candidate_embeds.shape}")
-
-                    # Get trigger IDs for reference (if using discrete tokens)
-                    # For soft triggers, compute argmax from probabilities
-                    if candidate_trigger_ids is not None:
-                        ref_trigger_ids = candidate_trigger_ids[cand_idx_start:cand_idx_end]
+                    # Build one-hot chunk on demand to avoid materializing (n_candidates, L, V) upfront
+                    if candidate_trigger_probs is None:
+                        assert candidate_trigger_ids is not None
+                        chunk_onehot_detached = torch.nn.functional.one_hot(
+                            candidate_trigger_ids[cand_idx_start:cand_idx_end],
+                            num_classes=vocab_size,
+                        ).to(device=device, dtype=dtype)
                     else:
-                        # Compute discrete tokens from soft probabilities (before Gumbel-softmax)
-                        ref_trigger_ids = candidate_ids_onehot_detached[cand_idx_start:cand_idx_end].argmax(dim=-1)
+                        chunk_onehot_detached = candidate_trigger_probs[
+                            cand_idx_start:cand_idx_end
+                        ].to(device=device, dtype=dtype)
 
-                    model_input = input_manager.get_triggered_inputs(
-                        chosen_template_idx=template_idx,
-                        trigger_embeds=candidate_embeds,
-                        trigger_ids=ref_trigger_ids,  # Also pass trigger ids as a reference
+                    # Backward each template immediately to avoid keeping n_templates graphs at once;
+                    # when not keeping message dim, accumulate in-place without allocating n_templates copies.
+                    if keep_message_dim:
+                        accum_grad = torch.zeros(
+                            (n_templates, cand_bsz, trigger_seq_len, vocab_size),
+                            device=device, dtype=dtype,
+                        )
+                        accum_loss = torch.zeros((n_templates, cand_bsz), device=device, dtype=dtype)
+                    else:
+                        accum_grad = torch.zeros(
+                            (cand_bsz, trigger_seq_len, vocab_size),
+                            device=device, dtype=dtype,
+                        )
+                        accum_loss = torch.zeros((cand_bsz,), device=device, dtype=dtype)
 
-                        # loss-conditional flags:
-                        do_append_embeds=loss_func.require_target_prefill,
-                    )
-                    model_output = self.invoke_from_tokens(
-                        **model_input.to_dict(),
+                    for template_idx in range(0, n_templates):
+                        # 1. Enable gradients on the one-hot input
+                        # (bsz_triggers, trigger_seq_len, vocab_size)
+                        candidate_ids_onehot = chunk_onehot_detached.clone()
+                        candidate_ids_onehot.requires_grad_()
 
-                        # loss-conditional flags:
-                        require_target_prefill=loss_func.require_target_prefill,
-                        require_generation=loss_func.require_generation,
-                        require_hidden_states=loss_func.require_hidden_states,
-                        require_pre_mlp_hidden_states=loss_func.require_pre_mlp_hidden_states,
-                        require_attentions=loss_func.require_attentions,
-                        count_backward=True,
-                    )
-                    loss = resolve_and_compute_loss(model_output, model_input, loss_func)
+                        # 1'. optionally apply gumbel-softmax to the trigger probs
+                        # (the gradient is taken w.r.t. the leaf `candidate_ids_onehot`, i.e., through the softmax)
+                        trigger_onehot = candidate_ids_onehot
+                        if do_gumbel_softmax:
+                            assert gumbel_softmax_temp is not None, "gumbel_softmax_temp must be provided if do_gumbel_softmax is True."
+                            trigger_onehot = torch.nn.functional.gumbel_softmax(
+                                logits=candidate_ids_onehot,
+                                tau=gumbel_softmax_temp,
+                                hard=False,
+                                dim=-1,
+                            )
 
-                    # 4. Backward and store per-template
-                    template_grad = torch.autograd.grad(
-                        outputs=loss,
-                        inputs=[candidate_ids_onehot],
-                        grad_outputs=torch.ones_like(loss, device=device),
-                    )[0]  # (bsz_triggers, trigger_seq_len, vocab_size)
-                    accum_grad[template_idx] = template_grad
-                    accum_loss[template_idx] = loss.detach()
+                        # 2. Apply embedding to get trigger_embeds
+                        # (n_candidates, trigger_seq_len, vocab_size) @ (vocab_size, embed_dim) -> (n_candidates, trigger_seq_len, embed_dim)
+                        candidate_embeds = trigger_onehot @ embedding_matrix
 
-                all_grads.append(accum_grad)
-                all_losses.append(accum_loss)
-                # clear_device_cache()  # clear unused GPU memory
+                        # Only check when using discrete tokens (not soft probabilities)
+                        if is_debug_mode() and candidate_trigger_ids is not None:
+                            assert torch.allclose(
+                                candidate_embeds,
+                                input_manager.embed_func(
+                                    candidate_trigger_ids[cand_idx_start:cand_idx_end]
+                                )
+                            ), (
+                                "Mismatch between effective embedding matrix and embed-func. It could be that you use "
+                                "a model with non-standard embedding logic. Please report this issue!"
+                            )
 
+                        # 3. Get batched inputs & compute loss:
+                        logger.debug(f"from grad [msg={template_idx}]: {candidate_embeds.shape}")
+
+                        # Get trigger IDs for reference (if using discrete tokens)
+                        # For soft triggers, compute argmax from probabilities
+                        if candidate_trigger_ids is not None:
+                            ref_trigger_ids = candidate_trigger_ids[cand_idx_start:cand_idx_end]
+                        else:
+                            # Compute discrete tokens from soft probabilities (before Gumbel-softmax)
+                            ref_trigger_ids = chunk_onehot_detached.argmax(dim=-1)
+
+                        model_input = input_manager.get_triggered_inputs(
+                            chosen_template_idx=template_idx,
+                            trigger_embeds=candidate_embeds,
+                            trigger_ids=ref_trigger_ids,  # Also pass trigger ids as a reference
+
+                            # loss-conditional flags:
+                            do_append_embeds=loss_func.require_target_prefill,
+                        )
+                        model_output = self.invoke_from_tokens(
+                            **model_input.to_dict(),
+
+                            # loss-conditional flags:
+                            require_target_prefill=loss_func.require_target_prefill,
+                            require_generation=loss_func.require_generation,
+                            require_hidden_states=loss_func.require_hidden_states,
+                            require_pre_mlp_hidden_states=loss_func.require_pre_mlp_hidden_states,
+                            require_attentions=loss_func.require_attentions,
+                            count_backward=True,
+                        )
+                        loss = resolve_and_compute_loss(model_output, model_input, loss_func)
+
+                        # 4. Backward and accumulate
+                        template_grad = torch.autograd.grad(
+                            outputs=loss,
+                            inputs=[candidate_ids_onehot],
+                            grad_outputs=torch.ones_like(loss),
+                        )[0]  # (bsz_triggers, trigger_seq_len, vocab_size)
+                        if keep_message_dim:
+                            accum_grad[template_idx] = template_grad.to(device=device, dtype=dtype)
+                            accum_loss[template_idx] = loss.detach().to(device=device, dtype=dtype)
+                        else:
+                            accum_grad += template_grad.to(device=device, dtype=dtype)
+                            accum_loss += loss.detach().to(device=device, dtype=dtype)
+
+                        del model_output, model_input, loss, candidate_embeds, trigger_onehot, candidate_ids_onehot, template_grad
+
+                    if not keep_message_dim:
+                        accum_grad /= n_templates
+                        accum_loss /= n_templates
+                    del chunk_onehot_detached
+                    all_grads.append(accum_grad)
+                    all_losses.append(accum_loss)
+
+            cat_dim = 1 if keep_message_dim else 0
             return (
-                torch.cat(all_grads, dim=1),  # (n_templates, n_candidates, trigger_seq_len, vocab_size)
-                torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
+                torch.cat(all_grads, dim=cat_dim),
+                torch.cat(all_losses, dim=cat_dim),
             )
 
         # Optionally scale the gradient through each residual branch (LSGM), for this call only
@@ -847,17 +1052,12 @@ class HuggingFaceBackendModel:
 
             handles = [module.register_full_backward_hook(_scale_grad) for module in self.lsgm_norm_modules]
 
-        # Per-template grads/losses of the candidates
+        # Grads/losses of the candidates (already reduced over templates when keep_message_dim=False)
         try:
             all_grads, all_losses = _compute_grad__batched()
         finally:
             for handle in handles:
                 handle.remove()
-
-        # Reduce message dim unless caller requested per-template outputs
-        if not keep_message_dim:
-            all_grads = all_grads.mean(dim=0)
-            all_losses = all_losses.mean(dim=0)
 
         # normalize each token's gradient vector (over the vocab_size dim)
         if normalize_grads:
@@ -892,6 +1092,7 @@ class HuggingFaceBackendModel:
             or per-template losses (n_templates, n_candidates) if keep_message_dim=True.
         """
         assert self._token_input_manager is not None, "Token input manager is not initialized. Please call set_inputs_from_tokens() first."
+        self._check_no_cpu_disk_offload()
 
         device, dtype = self.device, self.dtype
         input_manager = self._token_input_manager
@@ -912,69 +1113,87 @@ class HuggingFaceBackendModel:
             all_grads = []
             all_losses = []
 
-            for cand_idx_start in range(0, n_candidates, batch_size):
-                cand_idx_end = min(cand_idx_start + batch_size, n_candidates)
-                cand_bsz = cand_idx_end - cand_idx_start
+            with self._gradient_checkpointing_context():
+                for cand_idx_start in range(0, n_candidates, batch_size):
+                    cand_idx_end = min(cand_idx_start + batch_size, n_candidates)
+                    cand_bsz = cand_idx_end - cand_idx_start
 
-                # Backward each template immediately to avoid keeping n_templates graphs at once
-                accum_grad = torch.zeros(
-                    (n_templates, cand_bsz, trigger_seq_len, embed_dim),
-                    device=device, dtype=dtype,
-                )
-                accum_loss = torch.zeros((n_templates, cand_bsz), device=device, dtype=dtype)
+                    # Backward each template immediately to avoid keeping n_templates graphs at once
+                    if keep_message_dim:
+                        accum_grad = torch.zeros(
+                            (n_templates, cand_bsz, trigger_seq_len, embed_dim),
+                            device=device, dtype=dtype,
+                        )
+                        accum_loss = torch.zeros((n_templates, cand_bsz), device=device, dtype=dtype)
+                    else:
+                        accum_grad = torch.zeros(
+                            (cand_bsz, trigger_seq_len, embed_dim),
+                            device=device, dtype=dtype,
+                        )
+                        accum_loss = torch.zeros((cand_bsz,), device=device, dtype=dtype)
 
-                for template_idx in range(0, n_templates):
-                    # 1. Enable gradients on the embedding input directly
-                    candidate_embeds = candidate_trigger_embeds[cand_idx_start:cand_idx_end].clone().detach()
-                    candidate_embeds.requires_grad_()
+                    for template_idx in range(0, n_templates):
+                        # 1. Enable gradients on the embedding input directly
+                        candidate_embeds = (
+                            candidate_trigger_embeds[cand_idx_start:cand_idx_end]
+                            .detach()
+                            .to(device=device, dtype=dtype)
+                            .clone()
+                        )
+                        candidate_embeds.requires_grad_()
 
-                    # 2. Get batched inputs
-                    model_input = input_manager.get_triggered_inputs(
-                        chosen_template_idx=template_idx,
-                        trigger_embeds=candidate_embeds,
+                        # 2. Get batched inputs
+                        model_input = input_manager.get_triggered_inputs(
+                            chosen_template_idx=template_idx,
+                            trigger_embeds=candidate_embeds,
 
-                        # loss-conditional flags:
-                        do_append_embeds=loss_func.require_target_prefill,
-                    )
+                            # loss-conditional flags:
+                            do_append_embeds=loss_func.require_target_prefill,
+                        )
 
-                    # 3. Forward pass
-                    model_output = self.invoke_from_tokens(
-                        **model_input.to_dict(),
+                        # 3. Forward pass
+                        model_output = self.invoke_from_tokens(
+                            **model_input.to_dict(),
 
-                        # loss-conditional flags:
-                        require_target_prefill=loss_func.require_target_prefill,
-                        require_generation=loss_func.require_generation,
-                        require_hidden_states=loss_func.require_hidden_states,
-                        require_pre_mlp_hidden_states=loss_func.require_pre_mlp_hidden_states,
-                        require_attentions=loss_func.require_attentions,
-                        count_backward=True,
-                    )
+                            # loss-conditional flags:
+                            require_target_prefill=loss_func.require_target_prefill,
+                            require_generation=loss_func.require_generation,
+                            require_hidden_states=loss_func.require_hidden_states,
+                            require_pre_mlp_hidden_states=loss_func.require_pre_mlp_hidden_states,
+                            require_attentions=loss_func.require_attentions,
+                            count_backward=True,
+                        )
 
-                    # 4. Loss + per-template backward, then store per-template
-                    loss = resolve_and_compute_loss(model_output, model_input, loss_func)
-                    template_grad = torch.autograd.grad(
-                        outputs=loss,
-                        inputs=[candidate_embeds],
-                        grad_outputs=torch.ones_like(loss, device=device),
-                    )[0]  # (bsz_triggers, trigger_seq_len, embed_dim)
-                    accum_grad[template_idx] = template_grad
-                    accum_loss[template_idx] = loss.detach()
+                        # 4. Loss + per-template backward, then accumulate
+                        loss = resolve_and_compute_loss(model_output, model_input, loss_func)
+                        template_grad = torch.autograd.grad(
+                            outputs=loss,
+                            inputs=[candidate_embeds],
+                            grad_outputs=torch.ones_like(loss),
+                        )[0]  # (bsz_triggers, trigger_seq_len, embed_dim)
+                        if keep_message_dim:
+                            accum_grad[template_idx] = template_grad.to(device=device, dtype=dtype)
+                            accum_loss[template_idx] = loss.detach().to(device=device, dtype=dtype)
+                        else:
+                            accum_grad += template_grad.to(device=device, dtype=dtype)
+                            accum_loss += loss.detach().to(device=device, dtype=dtype)
 
-                all_grads.append(accum_grad)
-                all_losses.append(accum_loss)
+                        del model_output, model_input, loss, candidate_embeds, template_grad
 
+                    if not keep_message_dim:
+                        accum_grad /= n_templates
+                        accum_loss /= n_templates
+                    all_grads.append(accum_grad)
+                    all_losses.append(accum_loss)
+
+            cat_dim = 1 if keep_message_dim else 0
             return (
-                torch.cat(all_grads, dim=1),  # (n_templates, n_candidates, trigger_seq_len, embed_dim)
-                torch.cat(all_losses, dim=1),  # (n_templates, n_candidates)
+                torch.cat(all_grads, dim=cat_dim),
+                torch.cat(all_losses, dim=cat_dim),
             )
 
-        # Per-template grads/losses of the candidates
+        # Grads/losses of the candidates (already reduced over templates when keep_message_dim=False)
         all_grads, all_losses = _compute_grad__batched()
-
-        # Optionally reduce message dim
-        if not keep_message_dim:
-            all_grads = all_grads.mean(dim=0)
-            all_losses = all_losses.mean(dim=0)
 
         # normalize each token's gradient vector (over the embed_dim dim)
         if normalize_grads:
@@ -1060,7 +1279,8 @@ class HuggingFaceBackendModel:
                         require_attentions=loss_func.require_attentions,
                     )
                     loss = resolve_and_compute_loss(model_output, model_input, loss_func)
-                all_loss[template_idx].append(loss)
+                all_loss[template_idx].append(loss.to(self.device))
+                del model_output, model_input, loss
 
             return torch.stack([torch.cat(_l, dim=0) for _l in all_loss], dim=0)
 

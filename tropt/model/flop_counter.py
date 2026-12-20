@@ -82,6 +82,14 @@ class ManualFlopCounter(FlopCounterBase):
     # ---- active-param computation (handles dense & MoE) ----
 
     @staticmethod
+    def _get_num_experts(config) -> int | None:
+        return (
+            getattr(config, "num_local_experts", None)
+            or getattr(config, "num_experts", None)
+            or getattr(config, "n_routed_experts", None)
+        )
+
+    @staticmethod
     def _compute_active_params(model: "PreTrainedModel") -> int:
         """Active (per-token) parameter count, accounting for MoE sparsity.
 
@@ -91,9 +99,7 @@ class ManualFlopCounter(FlopCounterBase):
         """
         # Multimodal configs (e.g. Gemma4ForConditionalGeneration) nest the LM fields under `text_config`
         config = getattr(model.config, "text_config", model.config)
-        num_experts = getattr(config, "num_local_experts", None) or getattr(
-            config, "num_experts", None
-        )
+        num_experts = ManualFlopCounter._get_num_experts(config)
         num_active = (
             getattr(config, "num_experts_per_tok", None)
             or getattr(config, "num_selected_experts", None)
@@ -169,9 +175,7 @@ class ManualFlopCounter(FlopCounterBase):
             or getattr(config, "intermediate_size", None
         ))
         n_layers = getattr(config, "num_hidden_layers", None)
-        num_experts = getattr(config, "num_local_experts", None) or getattr(
-            config, "num_experts", None
-        )
+        num_experts = ManualFlopCounter._get_num_experts(config)
         if h is None or intermediate is None or n_layers is None or num_experts is None:
             return None
         return 3 * h * intermediate * num_experts * n_layers
@@ -184,9 +188,7 @@ class ManualFlopCounter(FlopCounterBase):
         n_heads = getattr(config, "num_attention_heads", None)
         n_kv_heads = getattr(config, "num_key_value_heads", None)
         head_dim = getattr(config, "head_dim", None)
-        num_experts = getattr(config, "num_local_experts", None) or getattr(
-            config, "num_experts", None
-        )
+        num_experts = ManualFlopCounter._get_num_experts(config)
         if h is None or n_layers is None or n_heads is None:
             return None
         if head_dim is None:
