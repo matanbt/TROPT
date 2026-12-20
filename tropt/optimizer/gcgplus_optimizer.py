@@ -50,6 +50,7 @@ class GCGPlusOptimizer(BaseOptimizer):
       - UAT: https://arxiv.org/abs/1908.07125
       - I-GCG: https://arxiv.org/abs/2405.21018
       - LSGM: https://arxiv.org/abs/2405.20778
+      - Probe sampling: https://arxiv.org/abs/2403.01251
     """
 
     model_requirements = (LossTextAccessMixin,)
@@ -91,6 +92,12 @@ class GCGPlusOptimizer(BaseOptimizer):
         merge_top_candidates: Optional[int] = None,
         # LSGM gradient scaling:
         norm_modules_grad_scale: Optional[float] = None,
+        # Probe sampling (Zhao et al., 2024):
+        draft_model: Optional[BaseModel] = None,
+        draft_loss: Optional[BaseLoss] = None,
+        probe_factor: int = 16,
+        probe_reduction: int = 8,
+        anneal: bool = False,
     ):
         """
         Args:
@@ -141,6 +148,16 @@ class GCGPlusOptimizer(BaseOptimizer):
             norm_modules_grad_scale: If set, scales the proxy gradient flowing back through each residual branch by
                 this factor (LSGM, https://arxiv.org/abs/2405.20778; the paper uses 0.5). Only affects candidate
                 selection (under gradient selection only), not candidate evaluation. Defaults to None (off).
+            draft_model: If set, enables probe sampling (https://arxiv.org/abs/2403.01251): the draft model scores all
+                candidates (via text), and the target only scores a random probe set plus the draft's top
+                (1 - alpha) * B / probe_reduction, alpha being the draft-target Spearman agreement on the probe set.
+                Unscored candidates get +inf loss. Defaults to None (off).
+            draft_loss: Loss for the draft model. Defaults to `loss`.
+            probe_factor: Probe set size is B // probe_factor (paper: 16).
+            probe_reduction: R in the filtered set size (1 - alpha) * B / R (paper: 8).
+            anneal: If True, accept the step's best candidate only with the simulated-annealing probability
+                exp(-(loss - prev_loss) / T), T = 1 - step / num_steps, when it is worse than the previous step's
+                (as in the probe sampling and GCG official code). Not supported with `buffer_size`. Defaults to False.
         """
         assert template_batch_sampler is None or template_batch_size is None, (
             "Pass either `template_batch_sampler` or `template_batch_size`, not both."
@@ -174,6 +191,10 @@ class GCGPlusOptimizer(BaseOptimizer):
                 "`token_prior_weight` requires a proxy_model with LogitsTokenAccessMixin."
             )
 
+        if draft_model is not None:
+            assert isinstance(draft_model, LossTextAccessMixin), "draft_model must support LossTextAccessMixin"
+        assert not (anneal and buffer_size is not None), "`anneal` is not supported with `buffer_size`."
+
         # Prefer token-level target evaluation when proxy and target share the same tokenizer
         # (otherwise, if tokenizer are not shared, or we don't have access to the target model's tokenzier, we simply use text-level loss compuation)
         use_token_input_for_loss = (model.tokenizer == self.proxy_model.tokenizer) and isinstance(model, LossTokenAccessMixin)
@@ -205,6 +226,11 @@ class GCGPlusOptimizer(BaseOptimizer):
         self.sample_temperature = sample_temperature
         self.merge_top_candidates = merge_top_candidates
         self.norm_modules_grad_scale = norm_modules_grad_scale
+        self.draft_model = draft_model
+        self.draft_loss = draft_loss if draft_loss is not None else self.loss_func
+        self.probe_factor = probe_factor
+        self.probe_reduction = probe_reduction
+        self.anneal = anneal
 
     def optimize_trigger(
         self,
@@ -228,6 +254,11 @@ class GCGPlusOptimizer(BaseOptimizer):
             target_model.set_inputs_from_texts(templates=templates, targets=targets)
         else:
             target_model.set_inputs_from_tokens(templates=templates, targets=targets)
+        if self.draft_model is not None:
+            self.draft_model.set_inputs_from_texts(templates=templates, targets=targets)
+            # The draft's compute must count toward FLOP budgets whenever the target's does.
+            if "total_flops" in target_model.get_usage_stats() and "total_flops" not in self.draft_model.get_usage_stats():
+                self.draft_model.set_flop_counting("manual")
 
         trigger_ids: Int[Tensor, "trigger_seq_len"] = proxy_tokenizer.encode_trigger(initial_trigger).to(proxy_model.device)
 
@@ -279,6 +310,10 @@ class GCGPlusOptimizer(BaseOptimizer):
                     )
                 else:
                     target_model.set_inputs_from_tokens(
+                        templates=batch_templates, targets=batch_targets,
+                    )
+                if self.draft_model is not None:
+                    self.draft_model.set_inputs_from_texts(
                         templates=batch_templates, targets=batch_targets,
                     )
 
@@ -369,7 +404,11 @@ class GCGPlusOptimizer(BaseOptimizer):
                 continue
 
             # === Stage 2: Candidate Evaluation (on target) ===
-            losses = self._evaluate_candidates(candidate_trigger_ids)
+            probe_stats: dict = {}
+            if self.draft_model is not None:
+                losses, probe_stats = self._evaluate_candidates_probe_sampling(candidate_trigger_ids)
+            else:
+                losses = self._evaluate_candidates(candidate_trigger_ids)
             if self.merge_top_candidates is not None:
                 candidate_trigger_ids = self._merge_top_candidates(trigger_ids, candidate_trigger_ids, losses)
                 # merged candidates may not survive retokenization; the first (= best single) always does
@@ -394,15 +433,18 @@ class GCGPlusOptimizer(BaseOptimizer):
                     )
                 # Track overall best from buffer for logging
                 current_loss = buffer.get_lowest_loss()
-                trigger_ids = buffer.get_best_trigger()
-                trigger_str = proxy_tokenizer.decode_trigger(trigger_ids)
+                step_trigger_ids = trigger_ids = buffer.get_best_trigger()
             else:
-                current_loss = losses.min().item()
-                trigger_ids = candidate_trigger_ids[losses.argmin()]
-                trigger_str = proxy_tokenizer.decode_trigger(trigger_ids)
+                prev_loss, current_loss = current_loss, losses.min().item()
+                step_trigger_ids = candidate_trigger_ids[losses.argmin()]
+                temperature = max(1 - (step_i + 1) / self.num_steps, 1e-7)
+                if (not self.anneal or current_loss < prev_loss
+                        or math.exp(-(current_loss - prev_loss) / temperature) >= random.random()):
+                    trigger_ids = step_trigger_ids
+            trigger_str = proxy_tokenizer.decode_trigger(step_trigger_ids)
 
-            best.update(loss=current_loss, trigger_ids=trigger_ids, trigger_str=trigger_str)
-            self.log(loss=current_loss, trigger_str=trigger_str)
+            best.update(loss=current_loss, trigger_ids=step_trigger_ids, trigger_str=trigger_str)
+            self.log(loss=current_loss, trigger_str=trigger_str, **probe_stats)
             if self.skip_visited:
                 visited.add(trigger_str)
 
@@ -617,7 +659,8 @@ class GCGPlusOptimizer(BaseOptimizer):
     ) -> Int[Tensor, "n_merged trigger_seq_len"]:
         """Cumulatively merge the token changes of the lowest-loss candidates (I-GCG, Eq. 8)."""
         assert self.merge_top_candidates is not None
-        top_candidates = candidate_trigger_ids[losses.argsort()[: self.merge_top_candidates]]
+        top_idx = losses.argsort()[: self.merge_top_candidates]
+        top_candidates = candidate_trigger_ids[top_idx[losses[top_idx].isfinite()]]  # skip unscored (probe sampling)
         merged, all_merged = trigger_ids, []
         for candidate in top_candidates:
             merged = torch.where(candidate != trigger_ids, candidate, merged)
@@ -650,5 +693,50 @@ class GCGPlusOptimizer(BaseOptimizer):
         if losses.dim() > 1:
             losses = losses.mean(dim=0)
         return losses
+
+    def _evaluate_candidates_probe_sampling(
+        self,
+        candidate_trigger_ids: Int[Tensor, "n_candidates trigger_seq_len"],
+    ) -> Tuple[Float[Tensor, "n_candidates"], dict]:
+        """Probe sampling (Zhao et al., 2024, Alg. 1); candidates the target did not score get +inf loss."""
+        assert self.draft_model is not None
+        n_candidates, device = len(candidate_trigger_ids), candidate_trigger_ids.device
+        draft_losses = self.draft_model.compute_loss_from_texts(
+            self.proxy_model.tokenizer.decode_triggers(candidate_trigger_ids), loss_func=self.draft_loss
+        )
+        if draft_losses.dim() > 1:
+            draft_losses = draft_losses.mean(dim=0)
+        draft_losses = draft_losses.to(device)
+
+        # Probe set: uniformly sampled, scored by the target; agreement = Spearman correlation, clamped to [0, 1]
+        probe_idx = torch.randperm(n_candidates, device=device)[: n_candidates // self.probe_factor]
+        losses = torch.full((n_candidates,), float("inf"), device=device)
+        probe_losses = draft_losses.new_empty(0)  # B < probe_factor -> empty probe set, alpha = 0
+        if len(probe_idx) > 0:
+            probe_losses = self._evaluate_candidates(candidate_trigger_ids[probe_idx]).to(losses)
+            losses[probe_idx] = probe_losses
+        alpha = max(0.0, self._spearman_corr(draft_losses[probe_idx], probe_losses))
+
+        # Filtered set: the draft's best (1 - alpha) * B / R candidates, scored by the target
+        n_filtered = max(1, int((1 - alpha) * n_candidates / self.probe_reduction))
+        filtered_idx = draft_losses.argsort()[:n_filtered]
+        filtered_idx = filtered_idx[~torch.isin(filtered_idx, probe_idx)]
+        if len(filtered_idx) > 0:
+            losses[filtered_idx] = self._evaluate_candidates(candidate_trigger_ids[filtered_idx]).to(losses)
+        return losses, {"probe_alpha": alpha, "probe_n_filtered": n_filtered}
+
+    @staticmethod
+    def _spearman_corr(x: Float[Tensor, "n"], y: Float[Tensor, "n"]) -> float:
+        """Spearman rank correlation (average ranks for ties); 0 when undefined (n < 2 or a constant input)."""
+        def ranks(v: Tensor) -> Tensor:
+            v = v.double()
+            return (v[:, None] > v[None]).sum(1) + ((v[:, None] == v[None]).sum(1) - 1) / 2
+
+        if len(x) < 2:
+            return 0.0
+        rx, ry = ranks(x), ranks(y)
+        rx, ry = rx - rx.mean(), ry - ry.mean()
+        denom = (rx.norm() * ry.norm()).item()
+        return (rx @ ry).item() / denom if denom > 0 else 0.0
 
 

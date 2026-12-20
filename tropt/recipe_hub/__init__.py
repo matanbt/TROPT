@@ -45,6 +45,7 @@ from .PAL__sitawarin2024 import (
     ral__sitawarin2024,
 )
 from .PEZ__wen2023 import pez__wen2023
+from .ProbeSampling__zhao2024 import gcg_ps__zhao2024, gcg_ps_anneal__zhao2024
 from .PromptRecovery__wen2023 import (
     evaluate_prompt_recovery,
     generate_image_from_prompt,
@@ -137,6 +138,10 @@ RECIPES = {
 
     # LSGM (Li 2024)
     "gcg_lsgm__li2024": gcg_lsgm__li2024,
+
+    # Probe sampling (Zhao 2024)
+    "gcg_ps__zhao2024": gcg_ps__zhao2024,
+    "gcg_ps_anneal__zhao2024": gcg_ps_anneal__zhao2024,
 
     # McPAL (Ben-Tov 2026) — PAL x MAC
     "mcpal__bentov2026": mcpal__bentov2026,

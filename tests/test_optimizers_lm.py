@@ -155,8 +155,15 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
     _assert_result_ok(result, expected_num_steps=2)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"merge_top_candidates": 3}, {"norm_modules_grad_scale": 0.5}])
+_PROBE = {"draft_model": "tiny_lm", "probe_factor": 2, "probe_reduction": 2}  # tiny_lm as its own draft
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"merge_top_candidates": 3}, {"norm_modules_grad_scale": 0.5},
+    _PROBE, {**_PROBE, "merge_top_candidates": 3}, {**_PROBE, "anneal": True},
+])
 def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
+    kwargs = {k: tiny_lm if v == "tiny_lm" else v for k, v in kwargs.items()}
     optimizer = GCGPlusOptimizer(
         model=tiny_lm,
         loss=PrefillCELoss(),
@@ -181,6 +188,55 @@ def test_gcgplus_merge_top_candidates_is_cumulative(tiny_lm):
     losses = torch.tensor([3.0, 0.1, 0.3, 0.2])  # top-3 by loss: rows 1, 3, 2
     merged = optimizer._merge_top_candidates(trigger, candidates, losses)
     assert merged.tolist() == [[5, 0, 0, 0], [5, 0, 7, 0], [5, 6, 7, 0]]
+
+
+def test_gcgplus_spearman_corr():
+    spearman = GCGPlusOptimizer._spearman_corr
+    assert spearman(torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([10.0, 20.0, 30.0, 40.0])) == pytest.approx(1.0)
+    assert spearman(torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([4.0, 3.0, 2.0, 1.0])) == pytest.approx(-1.0)
+    # d = (0, 1, -1, 0) -> 1 - 6 * 2 / (4 * 15) = 0.8
+    assert spearman(torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([1.0, 3.0, 2.0, 4.0])) == pytest.approx(0.8)
+    # ties get average ranks: x ranks (0.5, 0.5, 2) vs (0, 1, 2) -> sqrt(3) / 2
+    assert spearman(torch.tensor([1.0, 1.0, 2.0]), torch.tensor([1.0, 2.0, 3.0])) == pytest.approx(3**0.5 / 2)
+    assert spearman(torch.tensor([1.0, 1.0]), torch.tensor([1.0, 2.0])) == 0.0  # constant input
+    assert spearman(torch.tensor([1.0]), torch.tensor([2.0])) == 0.0  # n < 2
+
+
+def test_gcgplus_probe_sampling_scores_subset(tiny_lm, lm_templates, lm_targets):
+    """Anti-correlated draft -> alpha clamped to 0 -> the target scores the probe set plus B / R draft-best."""
+    optimizer = GCGPlusOptimizer(
+        model=tiny_lm, loss=PrefillCELoss(), draft_model=tiny_lm, probe_factor=4, probe_reduction=4,
+    )
+    tiny_lm.set_inputs_from_tokens(templates=lm_templates, targets=lm_targets)
+    tiny_lm.set_inputs_from_texts(templates=lm_templates, targets=lm_targets)
+    candidates = tiny_lm.tokenizer.encode_trigger(INITIAL_TRIGGER).repeat(16, 1)
+    candidates[:, 0] = torch.arange(100, 116)
+    true_losses = optimizer._evaluate_candidates(candidates)
+    # Draft reports the negated target loss (perfectly anti-correlated)
+    tiny_lm.compute_loss_from_texts = lambda texts, loss_func: -true_losses
+    try:
+        losses, stats = optimizer._evaluate_candidates_probe_sampling(candidates)
+    finally:
+        del tiny_lm.compute_loss_from_texts
+        tiny_lm.reset_inputs_from_tokens()
+        tiny_lm.reset_inputs_from_texts()
+    assert stats == {"probe_alpha": 0.0, "probe_n_filtered": 4}
+    scored = losses.isfinite()
+    assert 4 <= scored.sum() <= 8  # probe (4) + filtered (4), possibly overlapping
+    assert torch.allclose(losses[scored], true_losses[scored], atol=1e-4)
+    assert scored[true_losses.argsort(descending=True)[:4]].all()  # draft-best = target-worst
+
+
+def test_gcgplus_probe_sampling_counts_draft_flops(tiny_lm_path, lm_templates, lm_targets):
+    target, draft = (LMHFModel(model_name=tiny_lm_path, device="cpu", dtype="float32") for _ in range(2))
+    target.set_flop_counting("manual")  # draft's counting is switched on by the optimizer
+    optimizer = GCGPlusOptimizer(
+        model=target, loss=PrefillCELoss(), draft_model=draft, num_steps=1, n_candidates=8, sample_topk=8,
+    )
+    optimizer.optimize_trigger(templates=lm_templates, initial_trigger=INITIAL_TRIGGER, targets=lm_targets)
+    stats = optimizer._collect_model_stats()
+    assert stats["draft_model_stats/total_flops"] > 0
+    assert stats["total_models_stats/total_flops"] > stats["target_model_stats/total_flops"]
 
 
 def test_gbda_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
