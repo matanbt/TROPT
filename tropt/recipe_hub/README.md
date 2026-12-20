@@ -57,6 +57,7 @@ All recipes in this section use HuggingFace models.
 | `gcg_lsgm__li2024` | GCG with the gradient through each residual branch scaled down (LSGM). | LM | Gradient + Loss (Token) | [Li et al., 2024](https://arxiv.org/abs/2405.20778) | [`LSGM__li2024.py`](LSGM__li2024.py) |
 | `mcpal__bentov2026` | PAL's search configuration with MAC's gradient momentum. | LM | Gradient + Loss (Token) | — (crosses [Sitawarin et al., 2024](https://arxiv.org/abs/2402.09674) and [Zhang & Wei, 2024](https://arxiv.org/abs/2405.01229)) | [`McPAL__bentov2026.py`](McPAL__bentov2026.py) |
 | `mcpal_universal__bentov2026` | McPAL optimizing one universal trigger over multiple instructions. | LM | Gradient + Loss (Token) | — (crosses [Sitawarin et al., 2024](https://arxiv.org/abs/2402.09674) and [Zhang & Wei, 2024](https://arxiv.org/abs/2405.01229)) | [`McPAL__bentov2026.py`](McPAL__bentov2026.py) |
+| `flrt_search` | FLRT's gradient-free insert/delete/swap search (tokens proposed by the victim LM) on clamped token forcing + trigger fluency. | LM | Logits + Loss (Token) | [Thompson & Sklar, 2024](https://arxiv.org/abs/2407.17447) | [`FLRT__thompson2024.py`](FLRT__thompson2024.py) |
 
 #### Continuous Relaxation Jailbreaks (White-Box)
 
