@@ -35,7 +35,7 @@ def gcg_dpto(
         n_candidates=256,
         sample_topk=256,
         sample_n_replace=1,
-        topk_by_direction=True,
+        candidate_by_grad_dir=True,
         sample_temperature=0.5,  # paper gamma
         token_constraints=TokenConstraints(disallow_non_ascii=True, disallow_special_tokens=True),
         use_retokenize=True,

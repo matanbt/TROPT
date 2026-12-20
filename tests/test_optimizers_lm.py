@@ -157,7 +157,7 @@ def test_gcg_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets):
 
 @pytest.mark.parametrize("kwargs", [
     {}, {"merge_top_candidates": 3}, {"norm_modules_grad_scale": 0.5},
-    {"topk_by_direction": True, "sample_temperature": 0.5},
+    {"candidate_by_grad_dir": True, "sample_temperature": 0.5},
 ])
 def test_gcgplus_optimizer_end_to_end(tiny_lm, lm_templates, lm_targets, kwargs):
     optimizer = GCGPlusOptimizer(
